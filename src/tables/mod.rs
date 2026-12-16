@@ -276,12 +276,14 @@ fn merge_lattice_and_ruled(lattice_tables: Vec<Table>, ruled_tables: Vec<Table>)
         };
         let covered_by_lattice = lattice_tables.iter().any(|lattice| {
             // A partial outer border can produce a 1x1 lattice whose bbox is
-            // the whole table. Only a lattice at least as complete as the
-            // ruled reconstruction may supersede it. Row/col dominance is
-            // used (not cell count) because a complete lattice grid must
-            // cover both axes of the ruled reconstruction.
-            lattice.num_rows() >= ruled.num_rows()
-                && lattice.num_cols() >= ruled.num_cols()
+            // the whole table. Such a degenerate lattice must not suppress a
+            // richer ruled reconstruction; any non-degenerate lattice that
+            // covers the ruled region may still supersede it.
+            let lattice_is_degenerate =
+                lattice.num_rows() == 1 && lattice.num_cols() == 1;
+            let ruled_is_richer = ruled.num_rows() > 1 || ruled.num_cols() > 1;
+            let lattice_may_supersede = !lattice_is_degenerate || !ruled_is_richer;
+            lattice_may_supersede
                 && table_bbox(lattice).is_some_and(|lattice_bbox| {
                     intersection_area(ruled_bbox, lattice_bbox)
                         / bbox_area(ruled_bbox).max(1.0)
@@ -364,6 +366,48 @@ mod ruled_merge_tests {
         assert_eq!(merged.len(), 1);
         assert_eq!((merged[0].num_rows(), merged[0].num_cols()), (2, 4));
         assert_eq!(table_bbox(&merged[0]).unwrap().x1, 512.0);
+    }
+
+    #[test]
+    fn non_degenerate_lattice_supersedes_fragmented_ruled_table() {
+        let lattice = Table::new(
+            vec![(67.44, 248.0), (248.0, 405.0), (405.0, 546.36)],
+            vec![
+                (100.44, 123.0),
+                (123.0, 153.24),
+                (153.24, 190.8),
+                (190.8, 235.32),
+                (235.32, 272.4),
+                (272.4, 311.76),
+            ],
+            Flavor::Lattice,
+        );
+        let ruled = Table::new(
+            vec![(68.88, 248.0), (248.0, 405.0), (405.0, 546.36)],
+            vec![
+                (124.44, 138.6),
+                (138.6, 150.12),
+                (150.12, 153.24),
+                (153.24, 167.28),
+                (167.28, 177.6),
+                (177.6, 190.8),
+                (190.8, 208.32),
+                (208.32, 218.64),
+                (218.64, 235.32),
+                (235.32, 253.2),
+                (253.2, 264.0),
+                (264.0, 272.4),
+                (272.4, 288.0),
+                (288.0, 300.0),
+                (300.0, 311.76),
+            ],
+            Flavor::Lattice,
+        );
+
+        let merged = merge_lattice_and_ruled(vec![lattice], vec![ruled]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].num_rows(), merged[0].num_cols()), (6, 3));
     }
 
     #[test]
