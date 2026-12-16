@@ -1182,8 +1182,15 @@ fn build_ruled_table(
         .iter()
         .flat_map(|row| row.iter().map(|element| element.x1))
         .fold(f64::NEG_INFINITY, f64::max);
-    let _ = content_x1; // BISECT: tightening disabled
-    boundaries.push(x1);
+    // The widened x1 is only a capture band (booktabs numeric columns that
+    // hang past an inset rule). The table's own right edge is the rule end,
+    // extended only as far as the assigned row text actually reaches.
+    let report_x1 = if content_x1.is_finite() {
+        raw_x1.max(content_x1.min(x1))
+    } else {
+        raw_x1
+    };
+    boundaries.push(report_x1);
     if boundaries.windows(2).any(|pair| pair[1] - pair[0] <= 1.0) {
         return None;
     }
@@ -1192,7 +1199,7 @@ fn build_ruled_table(
     let mut row_bounds = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
         let top = if index == 0 {
-            y0 - config.line_tol
+            y0
         } else {
             let previous_bottom = rows[index - 1]
                 .iter()
@@ -1205,7 +1212,7 @@ fn build_ruled_table(
             (previous_bottom + current_top) / 2.0
         };
         let bottom = if index + 1 == rows.len() {
-            y1 + config.line_tol
+            y1
         } else {
             let current_bottom = row
                 .iter()
@@ -1227,7 +1234,7 @@ fn build_ruled_table(
         .iter()
         .filter(|element| {
             element.x_mid() >= x0
-                && element.x_mid() <= x1
+                && element.x_mid() <= report_x1
                 && element.y_mid() > y0
                 && element.y_mid() < y1
         })
@@ -1888,5 +1895,82 @@ mod tests {
         ];
         let groups = cluster_joints(&joints);
         assert_eq!(groups.len(), 1, "shared segment should merge into 1 cluster");
+    }
+
+    fn ruled_fixture(last_x1: f64) -> Vec<TextElement> {
+        (0..3)
+            .flat_map(|r| {
+                [(76.0, 140.0), (220.0, 280.0), (480.0, last_x1)]
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(c, (x0, x1))| TextElement {
+                        text: format!("r{r}c{c}"),
+                        x0,
+                        x1,
+                        y0: 114.0 + 26.0 * r as f64,
+                        y1: 124.0 + 26.0 * r as f64,
+                        font_size: 9.0,
+                        is_bold: false,
+                        chars: None,
+                    })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ruled_table_bbox_ends_at_the_rule_when_text_stays_inside() {
+        let rules: Vec<Segment> = [110.0, 136.0, 162.0, 188.0]
+            .iter()
+            .map(|&y| Segment {
+                x0: 72.0,
+                y0: y,
+                x1: 522.0,
+                y1: y,
+            })
+            .collect();
+        let elements = ruled_fixture(500.0);
+        let tables = extract_ruled_regions_from_paths(
+            &rules,
+            &[],
+            &elements,
+            612.0,
+            &ExtractConfig::default(),
+        );
+        assert_eq!(tables.len(), 1);
+        let table = &tables[0];
+        assert!(
+            (table.cols.last().unwrap().1 - 522.0).abs() < 0.01,
+            "bbox x1 must be the rule end, got {}",
+            table.cols.last().unwrap().1
+        );
+        assert!((table.rows.first().unwrap().0 - 110.0).abs() < 0.01);
+        assert!((table.rows.last().unwrap().1 - 188.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn ruled_table_bbox_keeps_booktabs_text_overhang() {
+        let rules: Vec<Segment> = [110.0, 136.0, 162.0, 188.0]
+            .iter()
+            .map(|&y| Segment {
+                x0: 72.0,
+                y0: y,
+                x1: 522.0,
+                y1: y,
+            })
+            .collect();
+        let elements = ruled_fixture(545.0);
+        let tables = extract_ruled_regions_from_paths(
+            &rules,
+            &[],
+            &elements,
+            612.0,
+            &ExtractConfig::default(),
+        );
+        assert_eq!(tables.len(), 1);
+        assert!(
+            (tables[0].cols.last().unwrap().1 - 545.0).abs() < 0.01,
+            "bbox x1 must cover real text overhang, got {}",
+            tables[0].cols.last().unwrap().1
+        );
     }
 }

@@ -275,9 +275,18 @@ fn merge_lattice_and_ruled(lattice_tables: Vec<Table>, ruled_tables: Vec<Table>)
             continue;
         };
         let covered_by_lattice = lattice_tables.iter().any(|lattice| {
-            table_bbox(lattice).is_some_and(|lattice_bbox| {
-                intersection_area(ruled_bbox, lattice_bbox) / bbox_area(ruled_bbox).max(1.0) >= 0.90
-            })
+            // A partial outer border can produce a 1x1 lattice whose bbox is
+            // the whole table. Only a lattice at least as complete as the
+            // ruled reconstruction may supersede it. Row/col dominance is
+            // used (not cell count) because a complete lattice grid must
+            // cover both axes of the ruled reconstruction.
+            lattice.num_rows() >= ruled.num_rows()
+                && lattice.num_cols() >= ruled.num_cols()
+                && table_bbox(lattice).is_some_and(|lattice_bbox| {
+                    intersection_area(ruled_bbox, lattice_bbox)
+                        / bbox_area(ruled_bbox).max(1.0)
+                        >= 0.90
+                })
         });
         if !covered_by_lattice {
             accepted_ruled.push(ruled);
@@ -291,11 +300,15 @@ fn merge_lattice_and_ruled(lattice_tables: Vec<Table>, ruled_tables: Vec<Table>)
                 return true;
             };
             !accepted_ruled.iter().any(|ruled| {
-                table_bbox(ruled).is_some_and(|ruled_bbox| {
-                    intersection_area(lattice_bbox, ruled_bbox)
-                        / bbox_area(lattice_bbox).max(1.0)
-                        >= 0.90
-                })
+                ruled.num_rows() >= lattice.num_rows()
+                    && ruled.num_cols() >= lattice.num_cols()
+                    && table_bbox(ruled).is_some_and(|ruled_bbox| {
+                        let overlap = intersection_area(lattice_bbox, ruled_bbox);
+                        let min_area = bbox_area(lattice_bbox)
+                            .min(bbox_area(ruled_bbox))
+                            .max(1.0);
+                        overlap / min_area >= 0.90
+                    })
             })
         })
         .collect();
@@ -331,5 +344,44 @@ mod ruled_merge_tests {
         assert_eq!(merged[0].num_rows(), 3);
         assert_eq!(merged[0].num_cols(), 3);
         assert_eq!(table_bbox(&merged[0]).unwrap().x0, 50.0);
+    }
+
+    #[test]
+    fn outer_border_lattice_does_not_supersede_complete_ruled_grid() {
+        let outer_border = Table::new(
+            vec![(72.0, 512.0)],
+            vec![(382.0, 434.0)],
+            Flavor::Lattice,
+        );
+        let ruled = Table::new(
+            vec![(72.0, 182.0), (182.0, 292.0), (292.0, 402.0), (402.0, 512.0)],
+            vec![(382.0, 408.0), (408.0, 434.0)],
+            Flavor::Lattice,
+        );
+
+        let merged = merge_lattice_and_ruled(vec![outer_border], vec![ruled]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].num_rows(), merged[0].num_cols()), (2, 4));
+        assert_eq!(table_bbox(&merged[0]).unwrap().x1, 512.0);
+    }
+
+    #[test]
+    fn larger_outer_border_lattice_is_suppressed_by_complete_ruled_grid() {
+        let outer_border = Table::new(
+            vec![(50.0, 550.0)],
+            vec![(370.0, 450.0)],
+            Flavor::Lattice,
+        );
+        let ruled = Table::new(
+            vec![(72.0, 182.0), (182.0, 292.0), (292.0, 402.0), (402.0, 512.0)],
+            vec![(382.0, 408.0), (408.0, 434.0)],
+            Flavor::Lattice,
+        );
+
+        let merged = merge_lattice_and_ruled(vec![outer_border], vec![ruled]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].num_rows(), merged[0].num_cols()), (2, 4));
     }
 }
