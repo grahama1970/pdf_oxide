@@ -276,14 +276,11 @@ fn merge_lattice_and_ruled(lattice_tables: Vec<Table>, ruled_tables: Vec<Table>)
         };
         let covered_by_lattice = lattice_tables.iter().any(|lattice| {
             // A partial outer border can produce a 1x1 lattice whose bbox is
-            // the whole table. Such a degenerate lattice must not suppress a
-            // richer ruled reconstruction; any non-degenerate lattice that
-            // covers the ruled region may still supersede it.
-            let lattice_is_degenerate =
-                lattice.num_rows() == 1 && lattice.num_cols() == 1;
-            let ruled_is_richer = ruled.num_rows() > 1 || ruled.num_cols() > 1;
-            let lattice_may_supersede = !lattice_is_degenerate || !ruled_is_richer;
-            lattice_may_supersede
+            // the whole table. Only a lattice that is a real grid on both axes
+            // (rows and cols >= 2) may supersede the ruled reconstruction;
+            // 1xN and Nx1 strip fragments are exactly the same bug class.
+            lattice.num_rows() >= 2
+                && lattice.num_cols() >= 2
                 && table_bbox(lattice).is_some_and(|lattice_bbox| {
                     intersection_area(ruled_bbox, lattice_bbox)
                         / bbox_area(ruled_bbox).max(1.0)
@@ -366,6 +363,25 @@ mod ruled_merge_tests {
         assert_eq!(merged.len(), 1);
         assert_eq!((merged[0].num_rows(), merged[0].num_cols()), (2, 4));
         assert_eq!(table_bbox(&merged[0]).unwrap().x1, 512.0);
+    }
+
+    #[test]
+    fn one_row_lattice_strip_does_not_supersede_richer_ruled() {
+        let strip = Table::new(
+            vec![(72.0, 182.0), (182.0, 292.0), (292.0, 402.0), (402.0, 512.0)],
+            vec![(382.0, 434.0)],
+            Flavor::Lattice,
+        );
+        let ruled = Table::new(
+            vec![(72.0, 182.0), (182.0, 292.0), (292.0, 402.0), (402.0, 512.0)],
+            vec![(382.0, 408.0), (408.0, 434.0)],
+            Flavor::Lattice,
+        );
+
+        let merged = merge_lattice_and_ruled(vec![strip], vec![ruled]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].num_rows(), merged[0].num_cols()), (2, 4));
     }
 
     #[test]
