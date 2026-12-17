@@ -126,7 +126,12 @@ fn provenance_explains_geometric_surplus(
     {
         return false;
     }
-    let mut found_bracket_part = false;
+    // A multi-line or multi-column block bbox can overlap a neighboring line's
+    // span even though that span belongs to a different block. Exact block
+    // provenance is safe to use when every geometric surplus span is either a
+    // border bracket fragment or owned by exactly one other block in the same
+    // stream (that block still accounts for its own span). An unowned surplus
+    // remains a geometry disagreement and fails open.
     for span_index in geometric_indices
         .iter()
         .filter(|index| !exact_indices.contains(index))
@@ -143,9 +148,6 @@ fn provenance_explains_geometric_surplus(
         let bracket_only = characters
             .iter()
             .all(|character| matches!(*character, '\u{f8ee}' | '\u{f8fb}'));
-        found_bracket_part |= characters
-            .iter()
-            .any(|character| matches!(*character, '\u{f8ee}' | '\u{f8fb}'));
         if bracket_only {
             continue;
         }
@@ -160,7 +162,7 @@ fn provenance_explains_geometric_surplus(
             return false;
         }
     }
-    found_bracket_part
+    true
 }
 
 /// One span assigned to one cell during reconciliation.
@@ -904,6 +906,50 @@ mod tests {
             .consumed
             .iter()
             .any(|consumed| consumed.block_index == 0));
+    }
+
+    #[test]
+    fn exact_provenance_allows_overlapping_spans_owned_by_other_blocks() {
+        let mut neighbor = span("Description", 100.0, 125.0, 40.0, 8.0);
+        neighbor.sequence = 1;
+        let mut category = span("Category", 100.0, 137.0, 30.0, 8.0);
+        category.sequence = 2;
+        let mut mishap = span("Mishap Result Criteria", 150.0, 125.0, 80.0, 8.0);
+        mishap.sequence = 3;
+        let spans = vec![neighbor, category, mishap];
+        let blocks = vec![
+            BlockView {
+                // Multi-line block whose bbox also covers the neighboring
+                // "Description" span from the other block.
+                bbox: (95.0, 642.0, 140.0, 30.0),
+                text: "Category Mishap Result Criteria",
+                type_label: "Body".to_string(),
+            },
+            BlockView {
+                bbox: (95.0, 654.0, 50.0, 18.0),
+                text: "Description",
+                type_label: "Body".to_string(),
+            },
+        ];
+        let mut tables = vec![Table::new(
+            vec![(90.0, 140.0), (140.0, 250.0)],
+            vec![(110.0, 160.0)],
+            Flavor::Lattice,
+        )];
+
+        let result = reconcile_views_with_provenance(
+            &blocks,
+            &mut tables,
+            &spans,
+            PAGE_H,
+            &[vec![2, 3], vec![1]],
+        );
+
+        assert_eq!(result.consumed.len(), 2, "both exact-provenance blocks consumed");
+        assert!(result.retained_ambiguous.is_empty());
+        assert!(tables[0].cells[0][0].text.contains("Description"));
+        assert!(tables[0].cells[0][0].text.contains("Category"));
+        assert_eq!(tables[0].cells[0][1].text, "Mishap Result Criteria");
     }
 
     /// A block outside every table region is untouched.
