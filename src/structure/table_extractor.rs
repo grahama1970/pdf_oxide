@@ -377,16 +377,41 @@ fn extract_cell(
     let mut mcids = Vec::new();
     collect_mcids(cell_elem, &mut mcids);
 
-    // Find all text blocks that match these MCIDs
+    // Find all text blocks that match these MCIDs, joining them with position-aware
+    // spacing: insert a space only when there is a genuine horizontal gap between
+    // adjacent spans on the same line, or when spans are on different lines.
+    // This prevents spurious spaces inside CJK expressions like "Q（peu/d）" whose
+    // glyphs are stored as separate marked-content runs that abut each other.
     let mut cell_text = String::new();
+    let mut prev_block: Option<&TextBlock> = None;
     for mcid in &mcids {
         for block in text_blocks {
             if let Some(block_mcid) = block.mcid {
                 if block_mcid == *mcid {
-                    if !cell_text.is_empty() && !cell_text.ends_with(' ') {
-                        cell_text.push(' ');
+                    if !cell_text.is_empty() {
+                        let need_space = if let Some(prev) = prev_block {
+                            let y_diff = (block.bbox.y - prev.bbox.y).abs();
+                            let line_h = prev.bbox.height.max(block.bbox.height);
+                            if y_diff > line_h * 0.5 {
+                                // Different lines — always insert a space.
+                                true
+                            } else {
+                                // Same line — only insert a space when there is an actual
+                                // horizontal gap (> 15% of font size, matching document.rs).
+                                let gap = block.bbox.x - (prev.bbox.x + prev.bbox.width);
+                                let font_size =
+                                    prev.avg_font_size.max(block.avg_font_size).max(1.0);
+                                gap > font_size * 0.15
+                            }
+                        } else {
+                            !cell_text.ends_with(' ')
+                        };
+                        if need_space {
+                            cell_text.push(' ');
+                        }
                     }
                     cell_text.push_str(&block.text);
+                    prev_block = Some(block);
                     break;
                 }
             }

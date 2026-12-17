@@ -446,6 +446,64 @@ fn is_phantom_table(rows: &[Vec<&TextElement>], cols: &[(f64, f64)]) -> bool {
     cv > 1.0
 }
 
+/// Heuristic: reject Stream candidates that are table-of-contents leader runs
+/// split into a phantom multi-column grid rather than a real table.
+///
+/// Adapted from upstream pdf_oxide's `looks_like_prose_table`, narrowed to the
+/// TOC leader-dot shape this fork's Camelot-style Stream engine produces. A
+/// candidate is rejected when it has at least 10 non-empty cells, at least 3
+/// columns (leader runs clustered into their own columns), and leader-dot cells
+/// exceed 10%. Two-column leader tables (e.g. MIL-STD-882E's real FOREWORD /
+/// PARAGRAPH indexes) and prose tables without leader dots are preserved: the
+/// MIL family clone regression requires all 43 original Stream/Lattice tables
+/// to survive unchanged.
+fn looks_like_prose_table(table: &Table) -> bool {
+    if table.num_cols() < 3 {
+        return false;
+    }
+    let mut total = 0usize;
+    let mut leader_dots = 0usize;
+    for row in &table.cells {
+        for cell in row {
+            let trimmed = cell.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            total += 1;
+            if is_leader_dot_text(trimmed) {
+                leader_dots += 1;
+            }
+        }
+    }
+    if total < 10 {
+        return false;
+    }
+    let leader_ratio = leader_dots as f32 / total as f32;
+    leader_ratio > 0.10
+}
+
+/// True when a cell is only leader dots/whitespace, or contains a dot run of
+/// at least three dots (optionally separated by whitespace). Stream cells can
+/// combine a leader run with a page number or a wrapped title fragment in one
+/// cell, so the pure-dots test alone misses TOC leaders.
+fn is_leader_dot_text(text: &str) -> bool {
+    if text.chars().all(|c| c == '.' || c.is_whitespace()) {
+        return true;
+    }
+    let mut dots = 0usize;
+    for c in text.chars() {
+        if c == '.' {
+            dots += 1;
+            if dots >= 3 {
+                return true;
+            }
+        } else if !c.is_whitespace() {
+            dots = 0;
+        }
+    }
+    false
+}
+
 /// Extract tables from a page using the stream (text-based) parser.
 ///
 /// This is the main entry point for stream extraction on a single page.
@@ -547,6 +605,10 @@ pub fn extract_stream(
         table.accuracy = compute_accuracy(&errors);
         table.compute_whitespace();
         clamp_outer_edges_to_ink(&mut table, &area_elements);
+
+        if looks_like_prose_table(&table) {
+            continue;
+        }
 
         tables.push(table);
     }

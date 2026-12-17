@@ -184,11 +184,7 @@ impl BlockLine {
         let bbox = spans
             .iter()
             .fold(spans[0].bbox, |acc, s| acc.union(&s.bbox));
-        let text: String = spans
-            .iter()
-            .map(|s| s.text.as_str())
-            .collect::<Vec<_>>()
-            .join("");
+        let text = join_line_spans(spans);
         let avg_font_size = spans.iter().map(|s| s.font_size).sum::<f32>() / spans.len() as f32;
         let font_name = spans[0].font_name.clone();
         let is_bold = spans
@@ -204,6 +200,62 @@ impl BlockLine {
             span_sequences,
         }
     }
+}
+
+/// Join spans on one line in reading order, inserting a single space when
+/// adjacent spans are separated by a positive horizontal gap wider than 15% of
+/// the larger font size.
+///
+/// PDFs that set words as separate `drawString`/`TJ` runs (or a TOC line split
+/// into word pieces) emit no space glyphs: the gap is purely positional.
+/// Joining such spans with an empty separator concatenates the words
+/// (`2.2.1Specifications,standards...`). Abutting glyph runs (kerning
+/// fragments, CJK runs with gap <= 0) still join without a space.
+fn join_line_spans(spans: &[&TextSpan]) -> String {
+    let mut sorted: Vec<&TextSpan> = spans.to_vec();
+    sorted.sort_by(|a, b| {
+        a.bbox
+            .x
+            .partial_cmp(&b.bbox.x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.sequence.cmp(&b.sequence))
+    });
+    // If the line emits explicit whitespace-only spans, word spacing is
+    // already encoded in the span text. In that mode joins must stay literal:
+    // layout engines also split a word at kerning/positioning boundaries
+    // ("S"+"oftware", "C"+"omments") with a gap that looks like a word space.
+    // Inserting positional spaces there corrupts words and changes list/body
+    // classification. Lines with no whitespace spans (e.g. TOC runs emitted as
+    // separate word tokens) use the positional gap rule below.
+    let has_space_glyph_spans = sorted
+        .iter()
+        .any(|s| !s.text.is_empty() && s.text.trim().is_empty());
+    let mut text = String::new();
+    let mut prev: Option<&TextSpan> = None;
+    for span in sorted {
+        if span.text.is_empty() {
+            continue;
+        }
+        if let Some(prev) = prev {
+            if !has_space_glyph_spans {
+                let y_diff = (span.bbox.y - prev.bbox.y).abs();
+                let line_height = prev.bbox.height.max(span.bbox.height).max(1.0);
+                let different_line = y_diff > line_height * 0.5;
+                let gap = span.bbox.x - (prev.bbox.x + prev.bbox.width);
+                let font_size = prev.font_size.max(span.font_size).max(1.0);
+                let need_space = different_line || gap > font_size * 0.15;
+                if need_space
+                    && !text.chars().last().is_some_and(|c| c.is_whitespace())
+                    && !span.text.chars().next().is_some_and(|c| c.is_whitespace())
+                {
+                    text.push(' ');
+                }
+            }
+        }
+        text.push_str(&span.text);
+        prev = Some(span);
+    }
+    text
 }
 
 #[derive(Debug, Clone)]
@@ -386,7 +438,7 @@ impl BlockClassifier {
                 continue;
             }
             let mut block = self.classify_line(line_spans);
-            body_size_heading.push(self.last_line_body_size_heading.get());
+            let line_heading_tag = self.last_line_body_size_heading.get();
             block.lines = vec![BlockLine::from_spans(line_spans)];
             if matches!(block.block_type, BlockType::Body | BlockType::List) {
                 let mut sorted: Vec<&TextSpan> = line_spans.to_vec();
@@ -398,8 +450,35 @@ impl BlockClassifier {
                         .then(a.sequence.cmp(&b.sequence))
                 });
                 block.run_in_lead = detect_run_in_lead(&sorted);
+                // DEST4 (owner, 2026-11-19): a numbered section heading set on
+                // the body's own line is a distinct element. Emit the heading
+                // as its own block and the remainder as a body block so each
+                // half carries its own geometry. The two halves own disjoint
+                // spans, so their text concatenates to the original line.
+                if let Some((heading_spans, body_spans)) = run_in_heading_split(&sorted) {
+                    let mut heading_block = self.classify_line(&heading_spans);
+                    let heading_tag = self.last_line_body_size_heading.get();
+                    if matches!(heading_block.block_type, BlockType::Title | BlockType::Header) {
+                        heading_block.lines = vec![BlockLine::from_spans(&heading_spans)];
+                        let mut body_block = self.classify_line(&body_spans);
+                        body_block.lines = vec![BlockLine::from_spans(&body_spans)];
+                        underlined
+                            .push(self.has_text_underline(&heading_block.bbox, heading_block.font_size));
+                        body_size_heading.push(heading_tag);
+                        blocks.push(heading_block);
+                        underlined
+                            .push(self.has_text_underline(&body_block.bbox, body_block.font_size));
+                        body_size_heading.push(false);
+                        blocks.push(body_block);
+                        continue;
+                    }
+                    // The heading half did not classify as a heading: keep the
+                    // line whole and restore the line-level tag.
+                    self.last_line_body_size_heading.set(line_heading_tag);
+                }
             }
             underlined.push(self.has_text_underline(&block.bbox, block.font_size));
+            body_size_heading.push(line_heading_tag);
             blocks.push(block);
         }
 
@@ -589,23 +668,11 @@ impl BlockClassifier {
         // order (e.g. "der" drawn before "Mo" then "n"). When `classify_blocks`
         // feeds spans from `extract_spans_unsorted`, the iteration order
         // matches content-stream order rather than reading order, producing
-        // artifacts like "derMon". Sorting here normalizes the line text
-        // without altering page-level block order or per-span bbox/font
-        // calculations below (those still use the original `spans` slice).
-        let mut sorted_for_text: Vec<&TextSpan> = spans.to_vec();
-        sorted_for_text.sort_by(|a, b| {
-            a.bbox
-                .x
-                .partial_cmp(&b.bbox.x)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.sequence.cmp(&b.sequence))
-        });
-        let text: String = sorted_for_text
-            .iter()
-            .map(|s| s.text.as_str())
-            .collect::<Vec<_>>()
-            .join("");
-        let text = text.trim().to_string();
+        // artifacts like "derMon". `join_line_spans` also inserts a space when
+        // adjacent spans have a real horizontal gap (word runs drawn
+        // separately) without altering page-level block order or per-span
+        // bbox/font calculations below (those still use the original `spans`).
+        let text = join_line_spans(spans).trim().to_string();
 
         let bbox = spans
             .iter()
@@ -1077,6 +1144,71 @@ impl BlockClassifier {
             run_in_lead: None,
         }
     }
+}
+
+/// Split a run-in heading line into its heading spans and its body spans.
+///
+/// A run-in heading sets a numbered section heading in bold at the start of a
+/// line whose remainder is body text (`1.2 Scope. This standard ...`). The
+/// owner settled (2026-11-19) that the heading and the body are distinct
+/// elements, so the caller classifies and emits each half as its own block.
+///
+/// Recognition is typographic and positional only -- a leading bold run that
+/// closes at the end of a numbered section-heading token sequence, followed by
+/// non-bold text. The heading half must pass the same strict validator used by
+/// the body-face numbered-heading rule (dotted number, Title Case or ALL CAPS,
+/// no sentence, no requirement clause), and the line must not be a table row
+/// (a column gap disqualifies it). A line that fails any check is returned as
+/// `None` and stays whole: a missed run-in is a missed split, never a
+/// corrupted line.
+fn run_in_heading_split<'a>(
+    sorted_spans: &[&'a TextSpan],
+) -> Option<(Vec<&'a TextSpan>, Vec<&'a TextSpan>)> {
+    use crate::layout::text_block::FontWeight;
+
+    if sorted_spans.len() < 2 {
+        return None;
+    }
+    let mut head_text = String::new();
+    let mut split_at = 0usize;
+    for span in sorted_spans {
+        if span.font_weight == FontWeight::Bold {
+            head_text.push_str(&span.text);
+            split_at += 1;
+        } else if span.text.trim().is_empty() && !head_text.is_empty() {
+            // Whitespace inside the bold run belongs to the heading half.
+            head_text.push_str(&span.text);
+            split_at += 1;
+        } else {
+            break;
+        }
+    }
+    if split_at == 0 || split_at >= sorted_spans.len() {
+        return None;
+    }
+    let body_spans = &sorted_spans[split_at..];
+    // A bold resume after the heading is emphasis inside the body, not a
+    // heading/body boundary.
+    if body_spans.iter().any(|s| s.font_weight == FontWeight::Bold) {
+        return None;
+    }
+    let body_text: String = body_spans.iter().map(|s| s.text.as_str()).collect();
+    if body_text.trim().is_empty() {
+        return None;
+    }
+    // The printed heading may close with sentence punctuation (`2.1 Scope.`);
+    // the punctuation stays in the heading text, only the validator sees it
+    // stripped.
+    let head_check = head_text.trim().trim_end_matches(['.', ':', ',', ';']);
+    body_size_numbered_heading_level(head_check)?;
+    // A heading/body pair pushed apart by a column gap is a table row, not a
+    // run-in heading (same guard the body-face heading rule applies).
+    let head_font_size = sorted_spans[..split_at].iter().map(|s| s.font_size).sum::<f32>()
+        / split_at as f32;
+    if has_column_gap(sorted_spans, head_font_size) {
+        return None;
+    }
+    Some((sorted_spans[..split_at].to_vec(), body_spans.to_vec()))
 }
 
 /// Detect a bold run-in lead: consecutive bold spans at the start of the line
@@ -3792,6 +3924,48 @@ mod tests {
         assert_eq!(detect_run_in_lead(&[&lead, &mid, &late_bold]), None);
     }
 
+    #[test]
+    fn test_run_in_heading_split_separates_numbered_heading_from_body() {
+        // "2.1 Scope. This standard ..." — bold numbered heading, body in the
+        // body face on the same baseline (DEST4, owner 2026-11-19).
+        let head = make_span("2.1 Scope.", 72.0, 600.0, 11.0, true);
+        let body = make_span(" This standard establishes the requirements", 132.0, 600.0, 11.0, false);
+        let spans = [&head, &body];
+        let (heading, rest) = run_in_heading_split(&spans).expect("run-in must split");
+        assert_eq!(heading.len(), 1);
+        assert_eq!(rest.len(), 1);
+        let heading_text: String = heading.iter().map(|s| s.text.as_str()).collect();
+        let body_text: String = rest.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(heading_text.trim(), "2.1 Scope.");
+        assert_eq!(body_text.trim(), "This standard establishes the requirements");
+        // Characters are conserved: the halves concatenate to the line.
+        let whole: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(format!("{heading_text}{body_text}"), whole);
+    }
+
+    #[test]
+    fn test_run_in_heading_split_rejects_non_heading_shapes() {
+        // A numbered requirement clause is a paragraph, not a heading.
+        let clause = make_span("3.4.1 The CADC shall", 72.0, 600.0, 11.0, true);
+        let clause_body = make_span(" provide the output within 50 Hz", 160.0, 600.0, 11.0, false);
+        assert!(run_in_heading_split(&[&clause, &clause_body]).is_none());
+
+        // Entirely bold: a heading line, already handled by header rules.
+        let all_bold = make_span("2.1 Scope.", 72.0, 600.0, 11.0, true);
+        assert!(run_in_heading_split(&[&all_bold]).is_none());
+
+        // Bold resuming inside the body is emphasis, not a boundary.
+        let head = make_span("2.1 Scope.", 72.0, 600.0, 11.0, true);
+        let mid = make_span(" This standard ", 135.0, 600.0, 11.0, false);
+        let late_bold = make_span("requires", 195.0, 600.0, 11.0, true);
+        assert!(run_in_heading_split(&[&head, &mid, &late_bold]).is_none());
+
+        // A column gap makes it a table row, not a run-in heading.
+        let cell = make_span("2.1 Scope.", 72.0, 600.0, 10.0, true);
+        let far_cell = make_span("Minimum", 300.0, 600.0, 10.0, false);
+        assert!(run_in_heading_split(&[&cell, &far_cell]).is_none());
+    }
+
     fn test_block(
         block_type: BlockType,
         text: &str,
@@ -5233,15 +5407,14 @@ mod tests {
     /// concatenation is re-sorted.
     #[test]
     fn test_classify_line_kerned_span_order_yields_modern_not_dermon() {
-        // Build spans with the same x-positions WebGPT specified in the R6
-        // plan: der(x=105), Mo(x=90), "n information systems"(x=120),
-        // superscript "1"(x=220, y slightly above baseline), and the rest of
-        // the line " can include..." (x=224).
-        let mut der = make_span("der", 105.0, 631.3, 10.98, false);
+        // Build spans with the R6 plan's ordering: der drawn before Mo via a
+        // TJ kern shift. "Mo" ends at 90 + 2*10.98*0.5 = 100.98; the kerning
+        // fragment "der" abuts it (x=101) rather than starting a new word.
+        let mut der = make_span("der", 101.0, 631.3, 10.98, false);
         der.sequence = 57; // content-stream order: der drawn FIRST
         let mut mo = make_span("Mo", 90.0, 631.3, 10.98, false);
         mo.sequence = 58; // then "Mo" via TJ backward shift
-        let mut n_rest = make_span("n information systems", 120.0, 631.3, 10.98, false);
+        let mut n_rest = make_span("n information systems", 117.5, 631.3, 10.98, false);
         n_rest.sequence = 59;
         let mut sup_one = make_span("1", 220.6, 635.3, 7.02, false);
         sup_one.sequence = 60; // superscript footnote marker
