@@ -274,6 +274,53 @@ fn group_rows(elements: &[TextElement], row_tol: f64) -> Vec<Vec<&TextElement>> 
     rows
 }
 
+/// Split grouped rows into blocks that each share one column grid.
+///
+/// Two borderless tables stacked in one detection area (separated by a caption
+/// or a blank band) have different column grids; one grid fitted across both
+/// drops columns of the wider table. A block is closed when, after at least two
+/// multi-element rows have established its column ranges, a later multi-element
+/// row has a non-first element overlapping none of those ranges. The row that
+/// introduces the foreign column starts the next block; single-element rows
+/// directly above it (a caption) stay with the closed block, where
+/// `filter_title_footer_rows` strips them as trailing title rows.
+fn split_rows_by_column_grid<'a>(rows: Vec<Vec<&'a TextElement>>) -> Vec<Vec<Vec<&'a TextElement>>> {
+    let mut blocks: Vec<Vec<Vec<&TextElement>>> = Vec::new();
+    let mut current: Vec<Vec<&TextElement>> = Vec::new();
+    // Accumulated (x0, x1) ranges per column slot of the current block.
+    let mut ranges: Vec<(f64, f64)> = Vec::new();
+    let mut multi_rows = 0usize;
+
+    for row in rows {
+        if row.len() >= 2 {
+            let foreign = multi_rows >= 2
+                && row.iter().skip(1).any(|e| {
+                    !ranges.iter().any(|&(l, r)| e.x0 <= r && e.x1 >= l)
+                });
+            if foreign {
+                blocks.push(std::mem::take(&mut current));
+                ranges.clear();
+                multi_rows = 0;
+            }
+            multi_rows += 1;
+            for e in &row {
+                match ranges.iter_mut().find(|(l, r)| e.x0 <= *r && e.x1 >= *l) {
+                    Some((l, r)) => {
+                        *l = l.min(e.x0);
+                        *r = r.max(e.x1);
+                    },
+                    None => ranges.push((e.x0, e.x1)),
+                }
+            }
+        }
+        current.push(row);
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+    blocks
+}
+
 /// Detect column boundaries using mode-based approach.
 ///
 /// 1. Count elements per row, find the mode (most common element count).
@@ -566,13 +613,18 @@ pub fn extract_stream(
             continue;
         }
 
-        // Group into rows
-        let rows = group_rows(&area_elements, config.row_tol);
+        // Group into rows, then split stacked tables that do not share a column grid
+        let all_rows = group_rows(&area_elements, config.row_tol);
+        for rows in split_rows_by_column_grid(all_rows) {
         let rows = filter_title_footer_rows(&rows);
 
         if rows.len() < 2 {
             continue; // Need at least 2 rows for a table
         }
+
+        // Only this block's own elements may be assigned to its cells
+        let block_elements: Vec<TextElement> =
+            rows.iter().flat_map(|r| r.iter().map(|e| (*e).clone())).collect();
 
         // Detect columns
         let cols = detect_columns(&rows, area.width());
@@ -601,16 +653,17 @@ pub fn extract_stream(
         table.set_border(); // Stream tables have all borders
 
         // Assign text to cells
-        let errors = assign_text_to_cells(&mut table, &area_elements);
+        let errors = assign_text_to_cells(&mut table, &block_elements);
         table.accuracy = compute_accuracy(&errors);
         table.compute_whitespace();
-        clamp_outer_edges_to_ink(&mut table, &area_elements);
+        clamp_outer_edges_to_ink(&mut table, &block_elements);
 
         if looks_like_prose_table(&table) {
             continue;
         }
 
         tables.push(table);
+        }
     }
 
     tables
@@ -811,5 +864,38 @@ mod tests {
         let t = &tables[0];
         assert_eq!(t.num_rows(), 3, "expected 3 rows, got {}", t.num_rows());
         assert_eq!(t.num_cols(), 2, "expected 2 cols, got {}", t.num_cols());
+    }
+
+    #[test]
+    fn split_rows_separates_stacked_tables_with_different_grids() {
+        // A 3-column table directly above a 2-column table (caption between):
+        // one grid across both would drop the third column of the first.
+        let elements = make_elements(&[
+            &[("A", 10.0, 10.0, 40.0, 22.0), ("B", 100.0, 10.0, 140.0, 22.0), ("C", 200.0, 10.0, 240.0, 22.0)],
+            &[("a1", 10.0, 30.0, 40.0, 42.0), ("b1", 100.0, 30.0, 140.0, 42.0), ("c1", 200.0, 30.0, 240.0, 42.0)],
+            &[("a2", 10.0, 50.0, 40.0, 62.0), ("b2", 100.0, 50.0, 140.0, 62.0), ("c2", 200.0, 50.0, 240.0, 62.0)],
+            &[("Table two caption", 10.0, 80.0, 150.0, 92.0)],
+            &[("S", 10.0, 100.0, 40.0, 112.0), ("T", 160.0, 100.0, 190.0, 112.0)],
+            &[("s1", 10.0, 120.0, 40.0, 132.0), ("t1", 160.0, 120.0, 190.0, 132.0)],
+            &[("s2", 10.0, 140.0, 40.0, 152.0), ("t2", 160.0, 140.0, 190.0, 152.0)],
+        ]);
+        let rows = group_rows(&elements, 3.0);
+        let blocks = split_rows_by_column_grid(rows);
+        assert_eq!(blocks.len(), 2, "two grids must become two blocks");
+        assert_eq!(blocks[0].len(), 4, "first block keeps its caption row below it");
+        assert_eq!(blocks[1].len(), 3);
+    }
+
+    #[test]
+    fn split_rows_keeps_right_aligned_numeric_column_together() {
+        // Right-aligned numbers have different x0 per row but a shared right edge.
+        let elements = make_elements(&[
+            &[("Item", 10.0, 10.0, 50.0, 22.0), ("Amount", 100.0, 10.0, 160.0, 22.0)],
+            &[("a", 10.0, 30.0, 30.0, 42.0), ("1", 150.0, 30.0, 160.0, 42.0)],
+            &[("b", 10.0, 50.0, 30.0, 62.0), ("1000", 120.0, 50.0, 160.0, 62.0)],
+            &[("c", 10.0, 70.0, 30.0, 82.0), ("25", 140.0, 70.0, 160.0, 82.0)],
+        ]);
+        let blocks = split_rows_by_column_grid(group_rows(&elements, 3.0));
+        assert_eq!(blocks.len(), 1);
     }
 }
