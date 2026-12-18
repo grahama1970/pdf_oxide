@@ -280,10 +280,10 @@ fn group_rows(elements: &[TextElement], row_tol: f64) -> Vec<Vec<&TextElement>> 
 /// or a blank band) have different column grids; one grid fitted across both
 /// drops columns of the wider table. A block is closed when, after at least two
 /// multi-element rows have established its column ranges, a later multi-element
-/// row has a non-first element overlapping none of those ranges. The row that
-/// introduces the foreign column starts the next block; single-element rows
-/// directly above it (a caption) stay with the closed block, where
-/// `filter_title_footer_rows` strips them as trailing title rows.
+/// row directly below a lone-element (caption) row has a non-first element
+/// overlapping none of those ranges. The row that introduces the foreign column
+/// starts the next block; the caption row stays with the closed block, where
+/// `filter_title_footer_rows` strips it as a trailing title row.
 fn split_rows_by_column_grid<'a>(rows: Vec<Vec<&'a TextElement>>) -> Vec<Vec<Vec<&'a TextElement>>> {
     let mut blocks: Vec<Vec<Vec<&TextElement>>> = Vec::new();
     let mut current: Vec<Vec<&TextElement>> = Vec::new();
@@ -293,7 +293,12 @@ fn split_rows_by_column_grid<'a>(rows: Vec<Vec<&'a TextElement>>) -> Vec<Vec<Vec
 
     for row in rows {
         if row.len() >= 2 {
+            // A caption/title row (a lone element) directly above is required: a foreign
+            // column in the middle of a table body (ragged or split-word cells) is not
+            // evidence of a second table.
+            let after_separator = current.last().map_or(false, |prev| prev.len() == 1);
             let foreign = multi_rows >= 2
+                && after_separator
                 && row.iter().skip(1).any(|e| {
                     !ranges.iter().any(|&(l, r)| e.x0 <= r && e.x1 >= l)
                 });
@@ -897,5 +902,17 @@ mod tests {
         ]);
         let blocks = split_rows_by_column_grid(group_rows(&elements, 3.0));
         assert_eq!(blocks.len(), 1);
+    }
+
+    #[test]
+    fn split_rows_requires_separator_row_between_grids() {
+        let elements = make_elements(&[
+            &[("A", 10.0, 10.0, 40.0, 22.0), ("B", 100.0, 10.0, 140.0, 22.0), ("C", 200.0, 10.0, 240.0, 22.0)],
+            &[("a1", 10.0, 30.0, 40.0, 42.0), ("b1", 100.0, 30.0, 140.0, 42.0), ("c1", 200.0, 30.0, 240.0, 42.0)],
+            &[("a2", 10.0, 50.0, 40.0, 62.0), ("b2", 100.0, 50.0, 140.0, 62.0), ("c2", 200.0, 50.0, 240.0, 62.0)],
+            &[("S", 10.0, 80.0, 40.0, 92.0), ("T", 160.0, 80.0, 190.0, 92.0)],
+        ]);
+        let blocks = split_rows_by_column_grid(group_rows(&elements, 3.0));
+        assert_eq!(blocks.len(), 1, "no caption row between grids: keep one block");
     }
 }
