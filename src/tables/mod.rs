@@ -168,7 +168,13 @@ fn extract_page(
                 );
                 let tables = merge_lattice_and_ruled(lattice_tables, ruled_tables.clone());
                 if !tables.is_empty() {
-                    return Ok(tables);
+                    return Ok(augment_boxed_frames_with_stream(
+                        tables,
+                        &elements,
+                        page_width,
+                        page_height,
+                        config,
+                    ));
                 }
             }
 
@@ -244,6 +250,39 @@ fn extract_page(
             }
         },
     }
+}
+
+/// A page whose only ruled tables are 1x1 boxes (a framed figure or note) can
+/// still hold a borderless table elsewhere; returning just the frames loses it.
+/// Run the stream detector too and keep stream tables that do not overlap a frame.
+fn augment_boxed_frames_with_stream(
+    mut tables: Vec<Table>,
+    elements: &[TextElement],
+    page_width: f64,
+    page_height: f64,
+    config: &ExtractConfig,
+) -> Vec<Table> {
+    if tables.is_empty() || !tables.iter().all(|t| t.num_rows() == 1 && t.num_cols() == 1) {
+        return tables;
+    }
+    let frames: Vec<BBox> = tables.iter().filter_map(table_bbox).collect();
+    for stream_table in stream::extract_stream(elements, page_width, page_height, config) {
+        let Some(sb) = table_bbox(&stream_table) else {
+            continue;
+        };
+        let overlaps_frame = frames
+            .iter()
+            .any(|f| intersection_area(sb, *f) / bbox_area(sb).min(bbox_area(*f)).max(1.0) > 0.10);
+        if !overlaps_frame {
+            tables.push(stream_table);
+        }
+    }
+    tables.sort_by(|a, b| {
+        let ay = a.rows.first().map(|row| row.0).unwrap_or(f64::INFINITY);
+        let by = b.rows.first().map(|row| row.0).unwrap_or(f64::INFINITY);
+        ay.partial_cmp(&by).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    tables
 }
 
 fn table_bbox(table: &Table) -> Option<BBox> {
@@ -323,6 +362,25 @@ fn merge_lattice_and_ruled(lattice_tables: Vec<Table>, ruled_tables: Vec<Table>)
 #[cfg(test)]
 mod ruled_merge_tests {
     use super::*;
+
+    #[test]
+    fn boxed_frame_does_not_hide_borderless_stream_table() {
+        let frame = Table::new(vec![(72.0, 283.0)], vec![(411.0, 471.0)], Flavor::Lattice);
+        let el = |t: &str, x0: f64, y0: f64, x1: f64| TextElement {
+            text: t.to_string(), x0, y0, x1, y1: y0 + 10.0, font_size: 10.0, is_bold: false, chars: None,
+        };
+        let mut elements = Vec::new();
+        for (i, row) in [("Sensor", "Minimum", "Maximum"), ("Pitch", "-200", "200"), ("Roll", "40", "650"), ("Air", "0", "50000")].iter().enumerate() {
+            let y = 100.0 + 16.0 * i as f64;
+            elements.push(el(row.0, 76.0, y, 110.0));
+            elements.push(el(row.1, 232.0, y, 276.0));
+            elements.push(el(row.2, 388.0, y, 434.0));
+        }
+        let cfg = ExtractConfig { flavor: Flavor::Lattice, min_edge_elements: 2, ..Default::default() };
+        let out = augment_boxed_frames_with_stream(vec![frame], &elements, 612.0, 792.0, &cfg);
+        assert_eq!(out.len(), 2, "frame plus the stream table");
+        assert!(out.iter().any(|t| t.num_cols() == 3));
+    }
 
     #[test]
     fn full_ruled_region_supersedes_enclosed_lattice_fragment() {
