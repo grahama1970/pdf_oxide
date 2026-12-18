@@ -326,6 +326,56 @@ fn split_rows_by_column_grid<'a>(rows: Vec<Vec<&'a TextElement>>) -> Vec<Vec<Vec
     blocks
 }
 
+/// When single-element prose rows outnumber the table rows, the row-count mode is 1 and the
+/// whole candidate collapses to one column (rejected as phantom), even though a clear grid sits
+/// inside it. Narrow to the longest run of >= 3 consecutive rows that share one element count
+/// >= 2 and whose column left edges align within 2pt. Only fires when the mode is 1, i.e. exactly the candidates that would otherwise be
+/// rejected; candidates with a multi-column mode are returned unchanged.
+fn narrow_to_dense_run<'a>(rows: Vec<Vec<&'a TextElement>>) -> Vec<Vec<&'a TextElement>> {
+    let mut freq: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for r in &rows {
+        *freq.entry(r.len()).or_insert(0) += 1;
+    }
+    let mode = freq
+        .into_iter()
+        .max_by_key(|&(count, f)| (f, count))
+        .map(|(count, _)| count)
+        .unwrap_or(1);
+    if mode != 1 {
+        return rows;
+    }
+    let (mut best_start, mut best_len) = (0usize, 0usize);
+    let mut i = 0;
+    while i < rows.len() {
+        let n = rows[i].len();
+        let mut j = i;
+        while j < rows.len() && rows[j].len() == n {
+            j += 1;
+        }
+        if n >= 2 && j - i > best_len {
+            best_start = i;
+            best_len = j - i;
+        }
+        i = j;
+    }
+    if best_len < 3 {
+        return rows;
+    }
+    let run = &rows[best_start..best_start + best_len];
+    // A real grid aligns: every column's left edge agrees across the run. Garbled or
+    // overlaid prose that happens to split into equal element counts does not.
+    let width = run[0].len();
+    let aligned = (0..width).all(|c| {
+        let (lo, hi) = run.iter().fold((f64::MAX, f64::MIN), |(lo, hi), r| (lo.min(r[c].x0), hi.max(r[c].x0)));
+        hi - lo <= 2.0
+    });
+    if aligned {
+        run.to_vec()
+    } else {
+        rows
+    }
+}
+
 /// Detect column boundaries using mode-based approach.
 ///
 /// 1. Count elements per row, find the mode (most common element count).
@@ -622,6 +672,7 @@ pub fn extract_stream(
         let all_rows = group_rows(&area_elements, config.row_tol);
         for rows in split_rows_by_column_grid(all_rows) {
         let rows = filter_title_footer_rows(&rows);
+        let rows = narrow_to_dense_run(rows);
 
         if rows.len() < 2 {
             continue; // Need at least 2 rows for a table
@@ -869,6 +920,45 @@ mod tests {
         let t = &tables[0];
         assert_eq!(t.num_rows(), 3, "expected 3 rows, got {}", t.num_rows());
         assert_eq!(t.num_cols(), 2, "expected 2 cols, got {}", t.num_cols());
+    }
+
+    #[test]
+    fn runin_page_with_prose_above_yields_the_dense_grid() {
+        // Real span geometry of gen2-runin-dev-0001 page 1 (top-left origin).
+        let spans: [(&str, f64, f64, f64, f64); 27] = [
+            ("1 Verificati", 72.0, 78.0, 159.9, 92.0),
+            ("The actuator", 72.0, 100.2, 402.7, 110.2),
+            ("1.1 General", 72.0, 125.2, 131.3, 136.2),
+            ("The autopilo", 134.3699951171875, 125.2, 433.3, 136.2),
+            ("1.2 Applicab", 72.0, 150.2, 163.4, 162.2),
+            ("The actuator", 72.0, 169.8, 363.2, 179.8),
+            ("2 Quality As", 72.0, 194.8, 206.6, 208.8),
+            ("2.1 Purpose", 72.0, 223.0, 140.0, 235.0),
+            ("The ground s", 72.0, 242.6, 373.2, 252.6),
+            ("The ground s", 72.0, 261.6, 376.0, 271.6),
+            ("Table 1 Sens", 72.0, 280.6, 173.2, 290.6),
+            ("Sensor", 76.0, 295.6, 109.9, 305.6),
+            ("Minimum", 232.0, 295.6, 275.9, 305.6),
+            ("Maximum", 388.0, 295.6, 434.1, 305.6),
+            ("Pitch rate", 76.0, 311.6, 118.2, 321.6),
+            ("-200 deg/s", 232.0, 311.6, 279.2, 321.6),
+            ("200 deg/s", 388.0, 311.6, 431.9, 321.6),
+            ("Roll rate", 76.0, 327.6, 113.2, 337.6),
+            ("40 kt", 232.0, 327.6, 253.7, 337.6),
+            ("650 kt", 388.0, 327.6, 415.2, 337.6),
+            ("Airspeed", 76.0, 343.6, 115.5, 353.6),
+            ("0 ft", 232.0, 343.6, 245.9, 353.6),
+            ("50000 ft", 388.0, 343.6, 424.1, 353.6),
+            ("2.1.1 Tailor", 72.0, 371.6, 146.0, 382.6),
+            ("The flight c", 72.0, 389.9, 410.4, 399.9),
+            ("3 Applicable", 72.0, 414.9, 234.6, 428.9),
+            ("The flight c", 72.0, 437.1, 378.2, 447.1),
+        ];
+        let rows: Vec<[(&str, f64, f64, f64, f64); 1]> = spans.iter().map(|s| [*s]).collect();
+        let refs: Vec<&[(&str, f64, f64, f64, f64)]> = rows.iter().map(|r| &r[..]).collect();
+        let els = make_elements(&refs);
+        let out = extract_stream(&els, 612.0, 792.0, &ExtractConfig::default());
+        assert!(out.iter().any(|t| t.num_cols() == 3 && t.num_rows() == 4), "grid not recovered: {:?}", out.iter().map(|t| (t.num_rows(), t.num_cols())).collect::<Vec<_>>());
     }
 
     #[test]
