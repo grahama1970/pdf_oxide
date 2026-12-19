@@ -86,26 +86,66 @@ fn assign_with_char_splitting(
     // Group characters by column
     let mut col_chars: Vec<Vec<&CharPosition>> = vec![Vec::new(); table.cols.len()];
 
+    // Column of each glyph by its centre (None = outside every column).
+    let mut glyph_col: Vec<Option<usize>> = Vec::with_capacity(chars.len());
     for ch in chars {
         let x_mid = ch.x_mid();
         // Find column containing this character's center
-        let mut assigned = false;
-        for (c, &(cx0, cx1)) in table.cols.iter().enumerate() {
-            if x_mid >= cx0 && x_mid <= cx1 {
-                col_chars[c].push(ch);
-                assigned = true;
-                break;
-            }
-        }
+        let mut found = table.cols.iter().position(|&(cx0, cx1)| x_mid >= cx0 && x_mid <= cx1);
         // Column intervals are disjoint, so a glyph centered on a narrow
         // ruling-line gap between two columns matches no interval. Dropping it
         // loses real text, but assigning arbitrary out-of-grid glyphs to the
         // nearest column creates confident false cells. Keep only narrow
         // inter-column gap cases.
-        if !assigned {
-            if let Some(nearest) = nearest_column_for_narrow_gap(&table.cols, ch) {
-                col_chars[nearest].push(ch);
+        if found.is_none() {
+            found = nearest_column_for_narrow_gap(&table.cols, ch);
+        }
+        glyph_col.push(found);
+    }
+
+    // A word is never cut by a column boundary. A word is a maximal run of
+    // non-whitespace glyphs with no geometric gap between neighbours (a gap wider
+    // than 30% of the mean glyph width breaks the run, so two values set without a
+    // space glyph stay separate). Glyphs already placed in a column move to the
+    // column holding most of the word's placed glyphs (ties: leftmost). Glyphs the
+    // out-of-grid guard left unplaced stay unplaced. Camelot's default
+    // (split_text=False) also keeps a word whole; "DAEHCP" must not become
+    // "DAEH" | "CP".
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].char.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < chars.len() && !chars[i].char.is_whitespace() {
+            let w = ((chars[i - 1].x1 - chars[i - 1].x0) + (chars[i].x1 - chars[i].x0)) / 2.0;
+            if chars[i].x0 - chars[i - 1].x1 > 0.3 * w.max(0.0) {
+                break;
             }
+            i += 1;
+        }
+        let mut counts: Vec<usize> = vec![0; table.cols.len()];
+        for c in glyph_col[start..i].iter().flatten() {
+            counts[*c] += 1;
+        }
+        if let Some((best, _)) = counts
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0)
+            .max_by(|(ia, na), (ib, nb)| na.cmp(nb).then(ib.cmp(ia)))
+        {
+            for g in glyph_col[start..i].iter_mut() {
+                if g.is_some() {
+                    *g = Some(best);
+                }
+            }
+        }
+    }
+    for (ch, col) in chars.iter().zip(glyph_col.iter()) {
+        if let Some(c) = col {
+            col_chars[*c].push(ch);
         }
     }
 
@@ -752,9 +792,9 @@ mod tests {
     #[test]
     fn split_text_across_columns() {
         let mut table = make_table();
-        // Text "AB" spans both columns: 'A' in col 0, 'B' in col 1
+        // Text "A B" spans both columns: word 'A' in col 0, word 'B' in col 1
         let elements = vec![TextElement {
-            text: "AB".into(),
+            text: "A B".into(),
             x0: 50.0,
             y0: 10.0,
             x1: 150.0,
@@ -768,6 +808,11 @@ mod tests {
                     x1: 90.0,
                 }, // center=70, in col 0
                 CharPosition {
+                    char: ' ',
+                    x0: 90.0,
+                    x1: 110.0,
+                },
+                CharPosition {
                     char: 'B',
                     x0: 110.0,
                     x1: 150.0,
@@ -779,6 +824,81 @@ mod tests {
         assert_eq!(table.cells[0][0].text, "A", "col 0 should have 'A'");
         assert_eq!(table.cells[0][1].text, "B", "col 1 should have 'B'");
         assert_eq!(errors.len(), 2, "should have 2 assignments");
+    }
+
+    #[test]
+    fn word_crossing_column_boundary_stays_whole() {
+        // "DAEHCP" (MIL-STD-882E acronym list): the word's tail crosses the column
+        // boundary; it must stay one cell value, not "DAEH" | "CP".
+        let mut table = make_table();
+        let xs = [(60.0, 72.0), (72.0, 84.0), (84.0, 96.0), (96.0, 108.0), (108.0, 120.0), (120.0, 132.0)];
+        let word: Vec<CharPosition> = "DAEHCP"
+            .chars()
+            .zip(xs.iter())
+            .map(|(c, &(x0, x1))| CharPosition { char: c, x0, x1 })
+            .collect();
+        let elements = vec![TextElement {
+            text: "DAEHCP".into(),
+            x0: 60.0,
+            y0: 10.0,
+            x1: 132.0,
+            y1: 30.0,
+            font_size: 12.0,
+            is_bold: false,
+            chars: Some(word),
+        }];
+        assign_text_to_cells(&mut table, &elements);
+        assert_eq!(table.cells[0][0].text, "DAEHCP");
+        assert!(table.cells[0][1].text.is_empty());
+    }
+
+    fn elem(text: &str, glyphs: &[(char, f64, f64)]) -> TextElement {
+        TextElement {
+            text: text.into(),
+            x0: glyphs.first().map(|g| g.1).unwrap_or(0.0),
+            y0: 10.0,
+            x1: glyphs.last().map(|g| g.2).unwrap_or(0.0),
+            y1: 30.0,
+            font_size: 12.0,
+            is_bold: false,
+            chars: Some(glyphs.iter().map(|&(c, x0, x1)| CharPosition { char: c, x0, x1 }).collect()),
+        }
+    }
+
+    #[test]
+    fn out_of_grid_glyphs_in_a_word_stay_excluded() {
+        // Columns (0,50) and (150,200): the word "XAB" has X (centre 44) in col 0 and
+        // A, B (centres 52, 60) in the wide gutter. The guard drops A and B; the word
+        // pass must not pull them into col 0.
+        let mut table =
+            Table::new(vec![(0.0, 50.0), (150.0, 200.0)], vec![(0.0, 50.0)], Flavor::Stream);
+        // Contiguous glyphs (no gap), so A and B are in the same run as the placed X.
+        let e = elem("XAB", &[('X', 40.0, 48.0), ('A', 48.0, 56.0), ('B', 56.0, 64.0)]);
+        assign_text_to_cells(&mut table, &[e]);
+        assert_eq!(table.cells[0][0].text, "X");
+        assert!(table.cells[0][1].text.is_empty());
+    }
+
+    #[test]
+    fn two_numbers_without_space_but_with_gap_stay_separate() {
+        let mut table = make_table();
+        let e = elem("1234", &[('1', 80.0, 86.0), ('2', 86.0, 92.0), ('3', 120.0, 126.0), ('4', 126.0, 132.0)]);
+        assign_text_to_cells(&mut table, &[e]);
+        assert_eq!(table.cells[0][0].text, "12");
+        assert_eq!(table.cells[0][1].text, "34");
+    }
+
+    #[test]
+    fn right_aligned_value_crossing_left_boundary_goes_to_its_column() {
+        // "12345" right-aligned in col 1; its first glyph's centre lies in col 0.
+        let mut table = make_table();
+        let e = elem(
+            "12345",
+            &[('1', 94.0, 102.0), ('2', 102.0, 110.0), ('3', 110.0, 118.0), ('4', 118.0, 126.0), ('5', 126.0, 134.0)],
+        );
+        assign_text_to_cells(&mut table, &[e]);
+        assert!(table.cells[0][0].text.is_empty());
+        assert_eq!(table.cells[0][1].text, "12345");
     }
 
     #[test]
