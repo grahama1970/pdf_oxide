@@ -751,8 +751,16 @@ impl BlockClassifier {
             );
         }
 
+        // Heuristic: a body-size line that starts with a lowercase letter usually
+        // continues the sentence above it (MIL-STD-882E printed page 13, PDF page 19:
+        // "by selecting a design or material alternative ..." ends list item a.), so
+        // the running-footer rule does not apply to it. A real lowercase body-size
+        // footer would be kept as content; banner/page-number/boilerplate rules still apply.
+        let continues_body = (0.95..=1.05).contains(&size_ratio)
+            && trimmed.chars().next().is_some_and(|c| c.is_lowercase());
+
         // Running footer (bottom 8% of page, short text)
-        if y_ratio > 0.92 && trimmed.len() < 200 {
+        if y_ratio > 0.92 && trimmed.len() < 200 && !continues_body {
             // But check if it's actually a section header that happens to be at the bottom.
             // A running footer may restate the chapter/section name beside a page
             // marker ("<Chapter name>   PAGE 12"); structural page chrome wins.
@@ -5631,6 +5639,22 @@ mod tests {
         let blocks = classifier.classify_spans(&spans);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].block_type, BlockType::Body);
+    }
+
+    #[test]
+    fn test_body_size_lowercase_continuation_in_footer_band_is_body() {
+        // Body text at 12 pt; the last body line sits inside the bottom 8% band.
+        let mut spans: Vec<TextSpan> = (0..8)
+            .map(|i| make_span("Body text line at the normal size.", 72.0, 600.0 - 14.0 * i as f32, 12.0, false))
+            .collect();
+        spans.push(make_span("by selecting a design or material alternative.", 72.0, 45.0, 12.0, false));
+        spans.push(make_span("Source: http://example.mil -- Downloaded", 185.0, 26.0, 9.75, false));
+        let classifier = BlockClassifier::new_with_overrides(612.0, 792.0, &spans, Some(12.0), None);
+        let blocks = classifier.classify_spans(&spans);
+        let cont = blocks.iter().find(|b| b.text.starts_with("by selecting")).unwrap();
+        assert_ne!(cont.block_type, BlockType::Footer, "continuation line must stay content");
+        let src = blocks.iter().find(|b| b.text.starts_with("Source:")).unwrap();
+        assert_eq!(src.block_type, BlockType::Footer, "real footer stays a footer");
     }
 
     #[test]
