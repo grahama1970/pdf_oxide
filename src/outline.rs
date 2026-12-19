@@ -41,6 +41,11 @@ pub struct OutlineItem {
 
     /// Child bookmarks under this item
     pub children: Vec<OutlineItem>,
+
+    /// Destination top coordinate in PDF user space, from an explicit `/XYZ left top zoom`,
+    /// `/FitH top` or `/FitBH top` destination (named destinations followed). None when the
+    /// destination has no top (e.g. `/Fit`) or cannot be resolved.
+    pub top: Option<f32>,
 }
 
 /// Destination in the PDF
@@ -168,6 +173,7 @@ impl PdfDocument {
 
         // Extract destination
         let dest = self.parse_outline_destination(&item_obj, page_index_map, named_destinations)?;
+        let top = self.parse_outline_top(&item_obj, named_destinations);
 
         // Parse children if present
         let mut children = Vec::new();
@@ -203,7 +209,47 @@ impl PdfDocument {
             title,
             dest,
             children,
+            top,
         })
+    }
+
+    /// Top coordinate of an outline item's explicit destination, following /Dest, /A /D and named destinations.
+    fn parse_outline_top(&mut self, item: &Object, named_destinations: &NamedDestinations) -> Option<f32> {
+        let dict = item.as_dict()?;
+        let mut dest = match dict.get("Dest") {
+            Some(d) => d.clone(),
+            None => {
+                let mut action = dict.get("A")?.clone();
+                if let Object::Reference(r) = action {
+                    action = self.load_object(r).ok()?;
+                }
+                action.as_dict()?.get("D")?.clone()
+            },
+        };
+        for _ in 0..MAX_DESTINATION_DEPTH {
+            if let Object::Reference(r) = dest {
+                dest = self.load_object(r).ok()?;
+                continue;
+            }
+            let next = match &dest {
+                Object::String(name) => named_destinations
+                    .get(&NamedDestinationKey::String(name.clone()))
+                    .or_else(|| {
+                        named_destinations
+                            .get(&NamedDestinationKey::Name(Self::decode_pdf_text_string(name)))
+                    })
+                    .cloned(),
+                Object::Name(name) => named_destinations
+                    .get(&NamedDestinationKey::Name(name.clone()))
+                    .or_else(|| named_destinations.get(&NamedDestinationKey::String(name.as_bytes().to_vec())))
+                    .cloned(),
+                Object::Dictionary(d) => d.get("D").cloned(),
+                Object::Array(arr) => return explicit_destination_top(arr),
+                _ => None,
+            };
+            dest = next?;
+        }
+        None
     }
 
     /// Parse destination from an outline item.
@@ -452,9 +498,36 @@ impl PdfDocument {
     }
 }
 
+/// `top` of an explicit destination array: `[page /XYZ left top zoom]`, `[page /FitH top]`, `[page /FitBH top]`.
+fn explicit_destination_top(arr: &[Object]) -> Option<f32> {
+    let num = |o: &Object| match o {
+        Object::Integer(v) => Some(*v as f32),
+        Object::Real(v) => Some(*v as f32),
+        _ => None,
+    };
+    match arr.get(1)?.as_name()? {
+        "XYZ" => num(arr.get(3)?),
+        "FitH" | "FitBH" => num(arr.get(2)?),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_destination_top_reads_xyz_fith_and_ignores_fit() {
+        let p = Object::Reference(ObjectRef::new(3, 0));
+        let xyz = vec![p.clone(), Object::Name("XYZ".into()), Object::Integer(72), Object::Real(700.5), Object::Null];
+        assert_eq!(explicit_destination_top(&xyz), Some(700.5));
+        let fith = vec![p.clone(), Object::Name("FitH".into()), Object::Integer(640)];
+        assert_eq!(explicit_destination_top(&fith), Some(640.0));
+        let fit = vec![p.clone(), Object::Name("Fit".into())];
+        assert_eq!(explicit_destination_top(&fit), None);
+        let xyz_null = vec![p, Object::Name("XYZ".into()), Object::Null, Object::Null, Object::Null];
+        assert_eq!(explicit_destination_top(&xyz_null), None);
+    }
 
     #[test]
     fn test_outline_item_creation() {
@@ -462,6 +535,7 @@ mod tests {
             title: "Chapter 1".to_string(),
             dest: Some(Destination::PageIndex(0)),
             children: vec![],
+            top: None,
         };
 
         assert_eq!(item.title, "Chapter 1");
@@ -475,12 +549,14 @@ mod tests {
             title: "Section 1.1".to_string(),
             dest: Some(Destination::PageIndex(1)),
             children: vec![],
+            top: None,
         };
 
         let parent = OutlineItem {
             title: "Chapter 1".to_string(),
             dest: Some(Destination::PageIndex(0)),
             children: vec![child],
+            top: None,
         };
 
         assert_eq!(parent.children.len(), 1);

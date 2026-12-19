@@ -7578,6 +7578,10 @@ fn outline_items_to_py(
             },
         }
 
+        match item.top {
+            Some(t) => dict.set_item("top", t)?,
+            None => dict.set_item("top", py.None())?,
+        }
         let children = outline_items_to_py(py, &item.children)?;
         dict.set_item("children", children)?;
 
