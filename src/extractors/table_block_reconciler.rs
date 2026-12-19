@@ -463,6 +463,21 @@ fn reconcile_views_inner(
             // dropped from the output entirely once its block counts as
             // consumed).
             let regions = table.span_regions();
+            // A merged region is one cell on the page. A run whose centroid
+            // falls in a non-anchor column (the tail of a line that crosses the
+            // missing rule: "AC" | "-2k.") belongs to the anchor, otherwise the
+            // region holds two labels and is no longer recognised as a span.
+            for run in assigned_runs.iter_mut() {
+                if let Some(m) = regions.iter().find(|m| {
+                    run.row >= m.start_row
+                        && run.row < m.start_row + m.row_span
+                        && run.col >= m.start_col
+                        && run.col < m.start_col + m.col_span
+                }) {
+                    run.row = m.start_row;
+                    run.col = m.start_col;
+                }
+            }
             let mut expanded = cells_to_clear.clone();
             // Cells of a merged region whose held text the rebuild does not
             // reproduce. Their text came from the span pass, not from these
@@ -545,7 +560,7 @@ fn reconcile_views_inner(
             assigned_runs.sort_by(|a, b| {
                 (a.row, a.col)
                     .cmp(&(b.row, b.col))
-                    .then(a.y0.partial_cmp(&b.y0).unwrap_or(std::cmp::Ordering::Equal))
+                    .then(a.y1.partial_cmp(&b.y1).unwrap_or(std::cmp::Ordering::Equal))
                     .then(a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
             });
             assigned_runs.retain(|run| !kept_cells.contains(&(run.row, run.col)));
@@ -566,7 +581,7 @@ fn reconcile_views_inner(
                 let mut line_y = f64::NEG_INFINITY;
                 let mut prev_x1: Option<f64> = None;
                 for run in &assigned_runs[idx..end] {
-                    if !line.is_empty() && (run.y0 - line_y).abs() > 2.0 {
+                    if !line.is_empty() && (run.y1 - line_y).abs() > 2.0 {
                         lines.push(std::mem::take(&mut line));
                         prev_x1 = None;
                     }
@@ -578,7 +593,7 @@ fn reconcile_views_inner(
                         // "P" + "Torque"). Its sort position puts it next to
                         // that word with a backward or zero gap, so the gap test
                         // alone glues them.
-                        let baseline_shift = (run.y0 - line_y).abs() > height * 0.3;
+                        let baseline_shift = (run.y1 - line_y).abs() > height * 0.3;
                         // A backward gap means the runs are out of order on the
                         // line (a marker set to the left of a word it belongs
                         // with); it needs the same separator a forward gap does.
@@ -595,7 +610,7 @@ fn reconcile_views_inner(
                     // typesetter put in two font runs ("than" -> "tha n").
                     line.push_str(&run.text);
                     prev_x1 = Some(run.x1);
-                    line_y = run.y0;
+                    line_y = run.y1;
                 }
                 if !line.split_whitespace().next().is_some() {
                     line.clear();
@@ -720,6 +735,59 @@ mod tests {
         assert!(blocks.is_empty(), "no standalone duplicates remain");
         assert_eq!(tables[0].cells[0][0].text, "CONTROL NUMBER");
         assert_eq!(tables[0].cells[1][0].text, "AC-4(11) CONFIGURATION");
+    }
+
+    /// Letters at 7pt and a '-' at 9pt share one baseline (same bottom edge,
+    /// taller top edge). Ordering by the top edge sent the hyphen to the front
+    /// of the cell ("- DISABLE ... HIGH RISK").
+    #[test]
+    fn taller_glyph_on_a_shared_baseline_keeps_its_place() {
+        let spans = vec![
+            span("DISABLE HIGH", 100.0, 113.0, 70.0, 6.0),
+            span("-", 170.0, 110.0, 3.0, 9.0),
+            span("RISK", 173.0, 112.0, 20.0, 7.0),
+        ];
+        let mut blocks = classify(&spans);
+        let mut tables = vec![Table::new(
+            vec![(90.0, 400.0)],
+            vec![(100.0, 130.0)],
+            Flavor::Lattice,
+        )];
+        reconcile_page(&mut blocks, &mut tables, &spans, PAGE_H);
+        assert_eq!(tables[0].cells[0][0].text, "DISABLE HIGH-RISK");
+    }
+
+    /// A line that crosses a missing vertical rule ("AC" | "-2k.") is one
+    /// merged cell: every run lands in the anchor and the span survives.
+    #[test]
+    fn runs_inside_a_merged_region_go_to_its_anchor() {
+        let spans = vec![
+            span("Name", 100.0, 105.0, 30.0, 8.0),
+            span("W: Incorporated into AC", 100.0, 135.0, 105.0, 8.0),
+            span("-", 205.0, 134.0, 3.0, 9.0),
+            span("2k.", 208.0, 136.0, 12.0, 7.0),
+        ];
+        let mut blocks = classify(&spans);
+        let mut tables = vec![Table::new(
+            vec![(90.0, 200.0), (200.0, 400.0)],
+            vec![(100.0, 120.0), (130.0, 150.0)],
+            Flavor::Lattice,
+        )];
+        for row in &mut tables[0].cells {
+            for cell in row {
+                cell.left = true;
+                cell.right = true;
+                cell.top = true;
+                cell.bottom = true;
+            }
+        }
+        tables[0].cells[1][0].right = false;
+        tables[0].cells[1][1].left = false;
+        tables[0].cells[1][0].text = "W: Incorporated into AC-2k.".to_string();
+        reconcile_page(&mut blocks, &mut tables, &spans, PAGE_H);
+        assert_eq!(tables[0].cells[1][0].text, "W: Incorporated into AC-2k.");
+        assert_eq!(tables[0].cells[1][1].text, "");
+        assert_eq!(tables[0].span_regions().len(), 1);
     }
 
     #[test]
