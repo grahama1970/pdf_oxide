@@ -1194,7 +1194,10 @@ fn build_ruled_table(
     if boundaries.windows(2).any(|pair| pair[1] - pair[0] <= 1.0) {
         return None;
     }
-    let cols = boundaries.windows(2).map(|pair| (pair[0], pair[1])).collect();
+    let cols = boundaries
+        .windows(2)
+        .map(|pair| (pair[0], pair[1]))
+        .collect();
 
     let mut row_bounds = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
@@ -1297,10 +1300,7 @@ pub fn extract_ruled_regions_from_paths(
         if group.len() < 2 {
             continue;
         }
-        group.sort_by(|a, b| {
-            a.y0.partial_cmp(&b.y0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        group.sort_by(|a, b| a.y0.partial_cmp(&b.y0).unwrap_or(std::cmp::Ordering::Equal));
         let x0 = group
             .iter()
             .map(|rule| rule.x0.min(rule.x1))
@@ -1315,14 +1315,8 @@ pub fn extract_ruled_regions_from_paths(
         for index in 0..group.len() - 1 {
             let band_top = group[index].y0;
             let band_bottom = group[index + 1].y0;
-            let band_rows = ruled_rows(
-                elements,
-                x0,
-                band_top,
-                x1,
-                band_bottom,
-                config.row_tol.max(2.0),
-            );
+            let band_rows =
+                ruled_rows(elements, x0, band_top, x1, band_bottom, config.row_tol.max(2.0));
             let table_like = band_rows
                 .iter()
                 .map(|row| ruled_runs(row).len())
@@ -1498,7 +1492,16 @@ pub fn paths_to_segments(
                 .operations
                 .iter()
                 .any(|op| matches!(op, PathOperation::Rectangle(..)));
-            has_rect_ops || (bw > 5.0 && bh > 5.0)
+            // A fill-only shape that is not a thin line is a background (cell
+            // shading, notched cell frames): its edges are not rulings.
+            // Only LIGHT fills (luminance >= 0.75) are treated so; dark filled frames keep their edges.
+            let light_fill = path
+                .fill_color
+                .as_ref()
+                .is_some_and(|c| 0.299 * c.r + 0.587 * c.g + 0.114 * c.b >= 0.75);
+            has_rect_ops
+                || (bw > 5.0 && bh > 5.0)
+                || (light_fill && bw.abs() >= 2.0 && bh.abs() >= 2.0)
         };
         if !is_compound {
             let mut current = None;
@@ -1638,6 +1641,41 @@ fn dedup_segments(mut segments: Vec<Segment>, horizontal: bool, tol: f64) -> Vec
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn light_fill_cell_background_edges_are_not_rulings() {
+        use crate::elements::{PathContent, PathOperation};
+        use crate::layout::Color;
+        // Light cell-background strip (MIL-STD-882E Table III): grey fill, no stroke,
+        // 27.7 x 3.4 pt (between the 2 pt line and 5 pt compound cut-offs): not rulings.
+        let ops = vec![
+            PathOperation::MoveTo(95.31, 357.53),
+            PathOperation::LineTo(90.15, 357.53),
+            PathOperation::LineTo(72.75, 357.53),
+            PathOperation::LineTo(67.59, 357.53),
+            PathOperation::LineTo(67.59, 354.13),
+            PathOperation::LineTo(72.75, 354.13),
+            PathOperation::LineTo(90.15, 354.13),
+            PathOperation::LineTo(95.31, 354.13),
+            PathOperation::ClosePath,
+        ];
+        let mut bg = PathContent::from_operations(ops.clone());
+        bg.fill_color = Some(Color::new(0.945, 0.945, 0.945));
+        bg.stroke_color = None;
+        let (h, v) = paths_to_segments(&[bg], 792.0, 5.0);
+        assert!(
+            h.is_empty() && v.is_empty(),
+            "light background produced rulings: {:?} {:?}",
+            h,
+            v
+        );
+        // The same outline stroked IS a ruling source.
+        let mut ruled = PathContent::from_operations(ops);
+        ruled.fill_color = None;
+        ruled.stroke_color = Some(Color::new(0.0, 0.0, 0.0));
+        let (h2, _) = paths_to_segments(&[ruled], 792.0, 5.0);
+        assert!(!h2.is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -1763,20 +1801,116 @@ mod tests {
     #[test]
     fn detects_horizontal_rule_delimited_region_without_vertical_rules() {
         let elements = vec![
-            TextElement { text: "method".into(), x0: 60.0, y0: 102.0, x1: 90.0, y1: 110.0, font_size: 8.0, is_bold: false, chars: None },
-            TextElement { text: "top-1".into(), x0: 150.0, y0: 102.0, x1: 175.0, y1: 110.0, font_size: 8.0, is_bold: false, chars: None },
-            TextElement { text: "top-5".into(), x0: 250.0, y0: 102.0, x1: 275.0, y1: 110.0, font_size: 8.0, is_bold: false, chars: None },
-            TextElement { text: "model-a".into(), x0: 60.0, y0: 118.0, x1: 95.0, y1: 126.0, font_size: 8.0, is_bold: false, chars: None },
-            TextElement { text: "1.0".into(), x0: 150.0, y0: 118.0, x1: 165.0, y1: 126.0, font_size: 8.0, is_bold: false, chars: None },
-            TextElement { text: "2.0".into(), x0: 250.0, y0: 118.0, x1: 265.0, y1: 126.0, font_size: 8.0, is_bold: false, chars: None },
-            TextElement { text: "model-b".into(), x0: 60.0, y0: 132.0, x1: 95.0, y1: 140.0, font_size: 8.0, is_bold: false, chars: None },
-            TextElement { text: "3.0".into(), x0: 150.0, y0: 132.0, x1: 165.0, y1: 140.0, font_size: 8.0, is_bold: false, chars: None },
-            TextElement { text: "4.0".into(), x0: 250.0, y0: 132.0, x1: 265.0, y1: 140.0, font_size: 8.0, is_bold: false, chars: None },
+            TextElement {
+                text: "method".into(),
+                x0: 60.0,
+                y0: 102.0,
+                x1: 90.0,
+                y1: 110.0,
+                font_size: 8.0,
+                is_bold: false,
+                chars: None,
+            },
+            TextElement {
+                text: "top-1".into(),
+                x0: 150.0,
+                y0: 102.0,
+                x1: 175.0,
+                y1: 110.0,
+                font_size: 8.0,
+                is_bold: false,
+                chars: None,
+            },
+            TextElement {
+                text: "top-5".into(),
+                x0: 250.0,
+                y0: 102.0,
+                x1: 275.0,
+                y1: 110.0,
+                font_size: 8.0,
+                is_bold: false,
+                chars: None,
+            },
+            TextElement {
+                text: "model-a".into(),
+                x0: 60.0,
+                y0: 118.0,
+                x1: 95.0,
+                y1: 126.0,
+                font_size: 8.0,
+                is_bold: false,
+                chars: None,
+            },
+            TextElement {
+                text: "1.0".into(),
+                x0: 150.0,
+                y0: 118.0,
+                x1: 165.0,
+                y1: 126.0,
+                font_size: 8.0,
+                is_bold: false,
+                chars: None,
+            },
+            TextElement {
+                text: "2.0".into(),
+                x0: 250.0,
+                y0: 118.0,
+                x1: 265.0,
+                y1: 126.0,
+                font_size: 8.0,
+                is_bold: false,
+                chars: None,
+            },
+            TextElement {
+                text: "model-b".into(),
+                x0: 60.0,
+                y0: 132.0,
+                x1: 95.0,
+                y1: 140.0,
+                font_size: 8.0,
+                is_bold: false,
+                chars: None,
+            },
+            TextElement {
+                text: "3.0".into(),
+                x0: 150.0,
+                y0: 132.0,
+                x1: 165.0,
+                y1: 140.0,
+                font_size: 8.0,
+                is_bold: false,
+                chars: None,
+            },
+            TextElement {
+                text: "4.0".into(),
+                x0: 250.0,
+                y0: 132.0,
+                x1: 265.0,
+                y1: 140.0,
+                font_size: 8.0,
+                is_bold: false,
+                chars: None,
+            },
         ];
         let horizontal = vec![
-            Segment { x0: 50.0, y0: 100.0, x1: 300.0, y1: 100.0 },
-            Segment { x0: 50.0, y0: 112.0, x1: 300.0, y1: 112.0 },
-            Segment { x0: 50.0, y0: 150.0, x1: 300.0, y1: 150.0 },
+            Segment {
+                x0: 50.0,
+                y0: 100.0,
+                x1: 300.0,
+                y1: 100.0,
+            },
+            Segment {
+                x0: 50.0,
+                y0: 112.0,
+                x1: 300.0,
+                y1: 112.0,
+            },
+            Segment {
+                x0: 50.0,
+                y0: 150.0,
+                x1: 300.0,
+                y1: 150.0,
+            },
         ];
 
         let tables = extract_ruled_regions_from_paths(
