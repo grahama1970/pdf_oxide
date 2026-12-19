@@ -150,6 +150,7 @@ def _tables_from_engine(
                 "data": t.get("data", []),
                 "df_data": t.get("df_data", []),
                 "spans": t.get("spans", []),
+                "row_bounds": t.get("row_bounds", []),
                 "csv_data": data_to_csv(t.get("data", [])),
                 "html_data": data_to_html(t.get("data", []), t.get("spans")),
                 "text": table_text,
@@ -198,6 +199,7 @@ def _extract_tables(
                 "data": t.get("data", []),
                 "df_data": t.get("df_data", []),
                 "spans": t.get("spans", []),
+                "row_bounds": t.get("row_bounds", []),
                 "csv_data": data_to_csv(t.get("data", [])),
                 "html_data": data_to_html(t.get("data", []), t.get("spans")),
                 "text": (

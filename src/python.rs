@@ -7525,6 +7525,10 @@ fn table_to_pydict<'py>(
         let y1 = table.rows.last().map(|r| r.1).unwrap_or(0.0);
         dict.set_item("bbox", (x0, y0, x1, y1))?;
     }
+    // Per-row vertical bounds (same coordinate convention as bbox): lets a caller give
+    // every row its own page box, e.g. after joining a table continued across pages.
+    let row_bounds: Vec<(f64, f64)> = table.rows.iter().map(|r| (r.0, r.1)).collect();
+    dict.set_item("row_bounds", row_bounds)?;
 
     // Cell data as 2D list of strings
     let data = table.data();

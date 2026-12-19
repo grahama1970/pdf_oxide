@@ -626,7 +626,9 @@ pub fn extract_document_with_config(
             domain: profile.domain.clone(),
             complexity_score: profile.complexity_score,
             is_scanned: profile.is_scanned,
-            has_tables: profile.has_tables,
+            // The profiler samples the first pages with a default table config; tables
+            // the pipeline actually extracted are authoritative (NIST SP 800-53 Table C-1).
+            has_tables: profile.has_tables || !result_tables.is_empty(),
             has_images: profile.has_images,
             has_toc: profile.has_toc || toc_source != "none",
             toc_source,
