@@ -9309,10 +9309,12 @@ impl PdfDocument {
                     }
                 }
 
-                // Only clone+modify when ColorSpace needs resolving from indirect ref
+                // Only clone+modify when ColorSpace / Indexed lookup / SMask need resolving from indirect refs
                 let needs_cs_resolve = matches!(
                     &xobject,
                     Object::Stream { dict, .. } if matches!(dict.get("ColorSpace"), Some(Object::Reference(_)))
+                        || matches!(dict.get("ColorSpace"), Some(Object::Array(_)))
+                        || dict.get("SMask").is_some()
                 );
 
                 let resolved_xobject;
@@ -9322,6 +9324,83 @@ impl PdfDocument {
                         if let Some(Object::Reference(cs_ref)) = dict.get("ColorSpace") {
                             if let Ok(resolved_cs) = self.load_object(*cs_ref) {
                                 new_dict.insert("ColorSpace".to_string(), resolved_cs);
+                            }
+                        }
+                        // Indexed: resolve base and lookup; a lookup stream becomes its decoded byte string.
+                        if let Some(Object::Array(arr)) = new_dict.get("ColorSpace").cloned() {
+                            if arr.first().and_then(|o| o.as_name()) == Some("Indexed") && arr.len() >= 4 {
+                                let mut arr = arr.clone();
+                                if let Object::Reference(r) = arr[1] {
+                                    if let Ok(o) = self.load_object(r) {
+                                        arr[1] = o;
+                                    }
+                                }
+                                // [/ICCBased profile_ref]: resolve the profile stream so /N can be read.
+                                if let Object::Array(base) = &arr[1] {
+                                    if base.first().and_then(|o| o.as_name()) == Some("ICCBased") && base.len() > 1 {
+                                        if let Object::Reference(pr) = base[1] {
+                                            if let Ok(prof) = self.load_object(pr) {
+                                                let mut b = base.clone();
+                                                b[1] = prof;
+                                                arr[1] = Object::Array(b);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Object::Reference(r) = arr[3] {
+                                    if let Ok(o) = self.load_object(r) {
+                                        arr[3] = match &o {
+                                            Object::Stream { .. } => self
+                                                .decode_stream_with_encryption(&o, r)
+                                                .map(Object::String)
+                                                .unwrap_or(o),
+                                            _ => o,
+                                        };
+                                    }
+                                }
+                                new_dict.insert("ColorSpace".to_string(), Object::Array(arr));
+                            }
+                        }
+                        // SMask: decode the 8-bit soft mask so the image can carry alpha.
+                        if let Some(Object::Reference(sm_ref)) = dict.get("SMask") {
+                            if let Ok(sm) = self.load_object(*sm_ref) {
+                                let ok_8bpc = sm
+                                    .as_dict()
+                                    .and_then(|d| d.get("BitsPerComponent"))
+                                    .and_then(|o| o.as_integer())
+                                    == Some(8);
+                                if ok_8bpc {
+                                    if let Ok(mut bytes) = self.decode_stream_with_encryption(&sm, *sm_ref) {
+                                        let smd = sm.as_dict();
+                                        // Apply the mask's /Decode [Dmin Dmax] (default [0 1]): a = clamp(Dmin + s/255*(Dmax-Dmin)).
+                                        let dec = smd.and_then(|d| d.get("Decode")).and_then(|o| o.as_array()).and_then(|a| {
+                                            let n = |o: &Object| match o {
+                                                Object::Integer(v) => Some(*v as f64),
+                                                Object::Real(v) => Some(*v as f64),
+                                                _ => None,
+                                            };
+                                            if a.len() >= 2 { Some((n(&a[0])?, n(&a[1])?)) } else { None }
+                                        });
+                                        if let Some((d0, d1)) = dec {
+                                            if !(d0 == 0.0 && d1 == 1.0) {
+                                                for b in bytes.iter_mut() {
+                                                    *b = crate::extractors::images::decode_mask_sample(*b, d0, d1);
+                                                }
+                                            }
+                                        }
+                                        let dim = |k: &str| smd.and_then(|d| d.get(k)).and_then(|o| o.as_integer());
+                                        if let (Some(mw), Some(mh)) = (dim("Width"), dim("Height")) {
+                                            if mw > 0 && mh > 0 {
+                                                new_dict.insert("__SMaskData".to_string(), Object::String(bytes));
+                                                new_dict.insert("__SMaskW".to_string(), Object::Integer(mw));
+                                                new_dict.insert("__SMaskH".to_string(), Object::Integer(mh));
+                                                if let Some(Object::Array(m)) = smd.and_then(|d| d.get("Matte")) {
+                                                    new_dict.insert("__SMaskMatte".to_string(), Object::Array(m.clone()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         resolved_xobject = Object::Stream {

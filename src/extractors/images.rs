@@ -70,6 +70,12 @@ pub struct PdfImage {
     /// CCITT decompression parameters (for 1-bit bilevel images)
     #[serde(skip)]
     ccitt_params: Option<crate::decoders::CcittParams>,
+    /// 8-bit soft-mask alpha (one byte per pixel, same size as the image) from /SMask, when present.
+    #[serde(skip)]
+    alpha: Option<Vec<u8>>,
+    /// /Matte colour (0..1 per RGB component) the image colours were preblended against, when present.
+    #[serde(skip)]
+    matte: Option<[f32; 3]>,
 }
 
 impl PdfImage {
@@ -91,6 +97,8 @@ impl PdfImage {
             rotation_degrees: 0,
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             ccitt_params: None,
+            alpha: None,
+            matte: None,
         }
     }
 
@@ -115,6 +123,8 @@ impl PdfImage {
             rotation_degrees: rotation,
             matrix,
             ccitt_params: None,
+            alpha: None,
+            matte: None,
         }
     }
 
@@ -158,6 +168,8 @@ impl PdfImage {
             rotation_degrees: 0,
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             ccitt_params: Some(ccitt_params),
+            alpha: None,
+            matte: None,
         }
     }
 
@@ -387,6 +399,30 @@ impl PdfImage {
     /// JPEG data is decoded if necessary, and raw pixels are converted to the appropriate format.
     /// Special handling for 1-bit bilevel images (CCITT compressed).
     pub fn to_dynamic_image(&self) -> Result<image::DynamicImage> {
+        let img = self.to_dynamic_image_opaque()?;
+        match &self.alpha {
+            Some(a) if a.len() == (self.width as usize) * (self.height as usize)
+                && img.width() == self.width && img.height() == self.height =>
+            {
+                let mut rgba = img.to_rgba8();
+                for (px, &al) in rgba.pixels_mut().zip(a.iter()) {
+                    if let Some(m) = self.matte {
+                        unmatte_pixel(&mut px.0, al, m);
+                    }
+                    px.0[3] = al;
+                }
+                Ok(image::DynamicImage::ImageRgba8(rgba))
+            },
+            _ => Ok(img),
+        }
+    }
+
+    /// Soft-mask alpha attached from /SMask, if any.
+    pub fn alpha(&self) -> Option<&[u8]> {
+        self.alpha.as_deref()
+    }
+
+    fn to_dynamic_image_opaque(&self) -> Result<image::DynamicImage> {
         match &self.data {
             ImageData::Jpeg(jpeg_data) => {
                 // Decode JPEG data
@@ -850,14 +886,41 @@ pub fn extract_image_from_xobject(
             xobject.decode_stream_data()?
         };
         let pixel_format = color_space_to_pixel_format(&color_space);
+        let pixels = if color_space == ColorSpace::Indexed {
+            expand_indexed(color_space_obj, &decoded_data, width, height, bits_per_component, dict.get("Decode"))
+                .unwrap_or(decoded_data)
+        } else {
+            decoded_data
+        };
         ImageData::Raw {
-            pixels: decoded_data,
+            pixels,
             format: pixel_format,
         }
     };
 
     // Extract CCITT parameters if this is a 1-bit bilevel image
     let mut image = PdfImage::new(width, height, color_space, bits_per_component, data);
+    // /SMask resolved and decoded by the caller into a byte string (see PdfDocument image extraction).
+    if let Some(Object::String(alpha)) = dict.get("__SMaskData") {
+        let mw = dict.get("__SMaskW").and_then(|o| o.as_integer()).unwrap_or(0);
+        let mh = dict.get("__SMaskH").and_then(|o| o.as_integer()).unwrap_or(0);
+        image.alpha = map_soft_mask(alpha, mw, mh, width, height);
+        if let Some(Object::Array(m)) = dict.get("__SMaskMatte") {
+            let v: Vec<f32> = m.iter().filter_map(|o| match o {
+                Object::Integer(i) => Some(*i as f32),
+                Object::Real(r) => Some(*r as f32),
+                _ => None,
+            }).collect();
+            // /Matte is in the parent image's colour space. Gray (1) and RGB (3) mattes are undone exactly after the
+            // gray->RGB broadcast; any other matte (e.g. CMYK) cannot be undone here, so alpha is not attached and the
+            // image stays opaque rather than carrying preblended colours.
+            match (image.color_space, v.len()) {
+                (ColorSpace::DeviceGray | ColorSpace::CalGray, 1) => image.matte = Some([v[0], v[0], v[0]]),
+                (ColorSpace::DeviceRGB | ColorSpace::CalRGB, 3) => image.matte = Some([v[0], v[1], v[2]]),
+                _ => image.alpha = None,
+            }
+        }
+    }
 
     // Use override parameters if we detected a mismatch
     if let Some(ccitt_params) = ccitt_params_override {
@@ -2283,5 +2346,277 @@ mod tests {
         let image = extract_image_from_xobject(None, &xobject, None).unwrap();
         // Should still extract successfully (no filter applied)
         assert_eq!(image.width(), 1);
+    }
+}
+
+
+/// Expand Indexed-colour sample indices to 8-bit RGB through the palette.
+///
+/// `cs` must be `[/Indexed base hival lookup]` with `lookup` already a byte string (the caller resolves an indirect
+/// lookup stream). Supports 1/2/4/8-bit indices and DeviceGray/DeviceRGB/DeviceCMYK/ICCBased(N) bases.
+/// Returns None when the palette cannot be read, so the caller keeps the raw data.
+fn expand_indexed(
+    cs: &crate::object::Object,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    bpc: u8,
+    decode: Option<&crate::object::Object>,
+) -> Option<Vec<u8>> {
+    use crate::object::Object;
+    let arr = cs.as_array()?;
+    if arr.len() < 4 || arr[0].as_name() != Some("Indexed") {
+        return None;
+    }
+    let comps: usize = match &arr[1] {
+        Object::Name(n) if n == "DeviceGray" || n == "G" => 1,
+        Object::Name(n) if n == "DeviceRGB" || n == "RGB" => 3,
+        Object::Name(n) if n == "DeviceCMYK" || n == "CMYK" => 4,
+        Object::Array(a) if a.first().and_then(|o| o.as_name()) == Some("ICCBased") => {
+            // Unresolved profile or missing /N: refuse rather than guess the component count.
+            let n = a.get(1).and_then(|o| o.as_dict()).and_then(|d| d.get("N")).and_then(|o| o.as_integer())?;
+            if n < 1 {
+                return None;
+            }
+            n as usize
+        },
+        _ => return None,
+    };
+    if !matches!(comps, 1 | 3 | 4) {
+        return None;
+    }
+    let hival = arr[2].as_integer()?;
+    if !(0..=255).contains(&hival) {
+        return None;
+    }
+    let hival = hival as usize;
+    let lookup = arr[3].as_string()?;
+    if lookup.len() < (hival + 1).checked_mul(comps)? {
+        return None;
+    }
+    let bpc = bpc as usize;
+    if !matches!(bpc, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    let (w, h) = (width as usize, height as usize);
+    let row_bytes = w.checked_mul(bpc)?.checked_add(7)? / 8;
+    if data.len() < row_bytes.checked_mul(h)? {
+        return None;
+    }
+    // /Decode [Dmin Dmax] maps sample s to Dmin + s*(Dmax-Dmin)/(2^bpc-1); default [0 2^bpc-1] is identity.
+    let num = |o: &Object| match o {
+        Object::Integer(v) => Some(*v as f64),
+        Object::Real(v) => Some(*v as f64),
+        _ => None,
+    };
+    let maxs = ((1usize << bpc) - 1) as f64;
+    let dmap = match decode.and_then(|d| d.as_array()) {
+        Some(a) if a.len() >= 2 => {
+            let (d0, d1) = (num(&a[0])?, num(&a[1])?);
+            if d0 == 0.0 && d1 == maxs { None } else { Some((d0, d1)) }
+        },
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        let row = &data[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..w {
+            let idx = if bpc == 8 {
+                row[x] as usize
+            } else {
+                let bit = x * bpc;
+                let byte = row[bit / 8];
+                let shift = 8 - bpc - (bit % 8);
+                ((byte >> shift) & ((1u8 << bpc) - 1)) as usize
+            };
+            let idx = match dmap {
+                Some((d0, d1)) => (d0 + (idx as f64) * (d1 - d0) / maxs).round().max(0.0) as usize,
+                None => idx,
+            };
+            let i = idx.min(hival) * comps;
+            let c = &lookup[i..i + comps];
+            match comps {
+                1 => out.extend_from_slice(&[c[0], c[0], c[0]]),
+                4 => {
+                    let k = c[3] as f32 / 255.0;
+                    let f = |v: u8| ((1.0 - v as f32 / 255.0) * (1.0 - k) * 255.0).round() as u8;
+                    out.extend_from_slice(&[f(c[0]), f(c[1]), f(c[2])]);
+                },
+                _ => out.extend_from_slice(&c[..3]),
+            }
+        }
+    }
+    Some(out)
+}
+
+
+/// Undo /Matte preblending for one RGB pixel: c = m + (c' - m) / a (a > 0), clamped to 0..255.
+fn unmatte_pixel(px: &mut [u8; 4], alpha: u8, matte: [f32; 3]) {
+    if alpha == 0 {
+        return;
+    }
+    let a = alpha as f32 / 255.0;
+    for i in 0..3 {
+        let m = matte[i] * 255.0;
+        px[i] = (m + (px[i] as f32 - m) / a).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Map one 8-bit soft-mask sample through /Decode [d0 d1] to an 8-bit alpha.
+pub(crate) fn decode_mask_sample(s: u8, d0: f64, d1: f64) -> u8 {
+    ((d0 + (s as f64 / 255.0) * (d1 - d0)).clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Map an 8-bit soft mask of `mw`x`mh` samples onto a `w`x`h` image (nearest neighbour; the mask covers the same unit
+/// square as the image). Returns None for empty or inconsistent masks, so the image stays opaque.
+fn map_soft_mask(mask: &[u8], mw: i64, mh: i64, w: u32, h: u32) -> Option<Vec<u8>> {
+    if mw <= 0 || mh <= 0 || w == 0 || h == 0 {
+        return None;
+    }
+    let (mw, mh, w, h) = (mw as usize, mh as usize, w as usize, h as usize);
+    if mask.len() != mw.checked_mul(mh)? {
+        return None;
+    }
+    if (mw, mh) == (w, h) {
+        return Some(mask.to_vec());
+    }
+    // Nearest neighbour on pixel centres: src = floor((2*dst+1)*src_len / (2*dst_len)).
+    let centre = |d: usize, n_src: usize, n_dst: usize| -> Option<usize> {
+        Some((d.checked_mul(2)?.checked_add(1)?.checked_mul(n_src)? / n_dst.checked_mul(2)?).min(n_src - 1))
+    };
+    let mut out = Vec::with_capacity(w.checked_mul(h)?);
+    for y in 0..h {
+        let my = centre(y, mh, h)?;
+        for x in 0..w {
+            out.push(mask[my * mw + centre(x, mw, w)?]);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod smask_palette_tests {
+    use super::*;
+    use crate::object::Object;
+
+    #[test]
+    fn soft_mask_same_pixel_count_different_shape_is_resampled_not_reinterpreted() {
+        // 2x6 mask on a 3x4 image: same count (12) but must be mapped spatially.
+        let mask: Vec<u8> = (0..12).map(|i| if i % 2 == 0 { 0 } else { 255 }).collect();
+        let a = map_soft_mask(&mask, 2, 6, 3, 4).unwrap();
+        assert_eq!(a.len(), 12);
+        // left column of the image maps to mask column 0 (all 0), right column to mask column 1 (all 255)
+        for y in 0..4 {
+            assert_eq!(a[y * 3], 0);
+            assert_eq!(a[y * 3 + 2], 255);
+        }
+    }
+
+    #[test]
+    fn centre_sampling_all_pixels() {
+        // enlarge 2 -> 3: centres map to [0,1,1]; reduce 3 -> 2: [0,2]
+        assert_eq!(map_soft_mask(&[10, 20], 2, 1, 3, 1).unwrap(), vec![10, 20, 20]);
+        assert_eq!(map_soft_mask(&[10, 20, 30], 3, 1, 2, 1).unwrap(), vec![10, 30]);
+        assert_eq!(map_soft_mask(&[1, 2, 3, 4], 1, 4, 1, 2).unwrap(), vec![2, 4]);
+    }
+
+    fn smask_image(cs: &str, data: Vec<u8>, w: i64, matte: Vec<f64>) -> PdfImage {
+        let mut d = std::collections::HashMap::new();
+        d.insert("Subtype".to_string(), Object::Name("Image".into()));
+        d.insert("Width".to_string(), Object::Integer(w));
+        d.insert("Height".to_string(), Object::Integer(1));
+        d.insert("BitsPerComponent".to_string(), Object::Integer(8));
+        d.insert("ColorSpace".to_string(), Object::Name(cs.into()));
+        d.insert("__SMaskData".to_string(), Object::String(vec![128; w as usize]));
+        d.insert("__SMaskW".to_string(), Object::Integer(w));
+        d.insert("__SMaskH".to_string(), Object::Integer(1));
+        d.insert("__SMaskMatte".to_string(), Object::Array(matte.into_iter().map(Object::Real).collect()));
+        let x = Object::Stream { dict: d.into_iter().collect(), data: data.into() };
+        extract_image_from_xobject(None, &x, None).unwrap()
+    }
+
+    #[test]
+    fn gray_matte_undone_end_to_end() {
+        let px = smask_image("DeviceGray", vec![228], 1, vec![1.0]).to_dynamic_image().unwrap().to_rgba8();
+        assert!((px.get_pixel(0, 0).0[0] as i32 - 201).abs() <= 1, "{:?}", px.get_pixel(0, 0));
+        assert_eq!(px.get_pixel(0, 0).0[3], 128);
+    }
+
+    #[test]
+    fn cmyk_matte_leaves_image_opaque_not_preblended_alpha() {
+        let img = smask_image("DeviceCMYK", vec![0, 0, 0, 0], 1, vec![0.0, 0.0, 0.0, 0.0]);
+        assert!(img.alpha().is_none());
+    }
+
+    #[test]
+    fn matte_preblend_is_undone() {
+        // original 200 at alpha 0.5 preblended on matte 1.0 (255): c' = 255 + (200-255)*0.5 = 227.5 -> 228
+        let mut px = [228u8, 228, 228, 0];
+        unmatte_pixel(&mut px, 128, [1.0, 1.0, 1.0]);
+        assert!((px[0] as i32 - 200).abs() <= 1, "{}", px[0]);
+        let mut z = [7u8, 7, 7, 0];
+        unmatte_pixel(&mut z, 0, [1.0, 1.0, 1.0]);
+        assert_eq!(z[0], 7);
+    }
+
+    #[test]
+    fn mask_decode_ranges() {
+        assert_eq!(decode_mask_sample(255, 0.0, 0.5), 128);
+        assert_eq!(decode_mask_sample(0, 0.5, 0.0), 128);
+        assert_eq!(decode_mask_sample(255, 0.5, 0.0), 0);
+        assert_eq!(decode_mask_sample(0, 1.0, 0.0), 255);
+        assert_eq!(decode_mask_sample(200, 0.0, 1.0), 200);
+    }
+
+    #[test]
+    fn soft_mask_bad_length_is_rejected() {
+        assert!(map_soft_mask(&[0u8; 5], 2, 3, 2, 3).is_none());
+        assert!(map_soft_mask(&[0u8; 6], -1, 3, 2, 3).is_none());
+    }
+
+    fn cs(base: Object, hival: i64, lookup: Vec<u8>) -> Object {
+        Object::Array(vec![Object::Name("Indexed".into()), base, Object::Integer(hival), Object::String(lookup)])
+    }
+
+    #[test]
+    fn malformed_palette_returns_none_not_panic() {
+        assert!(expand_indexed(&cs(Object::Name("DeviceRGB".into()), -1, vec![0; 3]), &[0], 1, 1, 8, None).is_none());
+        assert!(expand_indexed(&cs(Object::Name("DeviceRGB".into()), 300, vec![0; 3]), &[0], 1, 1, 8, None).is_none());
+        let icc2 = Object::Array(vec![
+            Object::Name("ICCBased".into()),
+            Object::Dictionary([("N".to_string(), Object::Integer(2))].into_iter().collect()),
+        ]);
+        assert!(expand_indexed(&cs(icc2, 0, vec![0; 2]), &[0], 1, 1, 8, None).is_none());
+    }
+
+    #[test]
+    fn reversed_decode_flips_one_bit_indices() {
+        let c = cs(Object::Name("DeviceGray".into()), 1, vec![0, 255]);
+        let dec = Object::Array(vec![Object::Integer(1), Object::Integer(0)]);
+        assert_eq!(expand_indexed(&c, &[0b1000_0000], 2, 1, 1, None).unwrap(), vec![255, 255, 255, 0, 0, 0]);
+        assert_eq!(expand_indexed(&c, &[0b1000_0000], 2, 1, 1, Some(&dec)).unwrap(), vec![0, 0, 0, 255, 255, 255]);
+    }
+
+    fn icc(n: i64) -> Object {
+        let d = [("N".to_string(), Object::Integer(n))].into_iter().collect();
+        Object::Array(vec![Object::Name("ICCBased".into()), Object::Stream { dict: d, data: Vec::new().into() }])
+    }
+
+    #[test]
+    fn icc_resolved_profile_n1_and_n4() {
+        assert_eq!(expand_indexed(&cs(icc(1), 0, vec![7]), &[0], 1, 1, 8, None).unwrap(), vec![7, 7, 7]);
+        assert_eq!(expand_indexed(&cs(icc(4), 0, vec![0, 0, 0, 0]), &[0], 1, 1, 8, None).unwrap(), vec![255, 255, 255]);
+    }
+
+    #[test]
+    fn icc_unresolved_reference_is_refused() {
+        let r = Object::Array(vec![Object::Name("ICCBased".into()), Object::Reference(crate::object::ObjectRef::new(9, 0))]);
+        assert!(expand_indexed(&cs(r, 0, vec![0, 0, 0]), &[0], 1, 1, 8, None).is_none());
+    }
+
+    #[test]
+    fn valid_palette_expands() {
+        let out = expand_indexed(&cs(Object::Name("DeviceRGB".into()), 1, vec![1, 2, 3, 4, 5, 6]), &[1, 0], 2, 1, 8, None).unwrap();
+        assert_eq!(out, vec![4, 5, 6, 1, 2, 3]);
     }
 }

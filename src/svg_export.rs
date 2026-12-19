@@ -147,6 +147,34 @@ impl SvgRenderer {
                 },
 
                 // Line style
+                Operator::SetExtGState { dict_name } => {
+                    // Apply fill/stroke opacity (/ca, /CA) from the page's ExtGState; entries may be indirect.
+                    let mut res = resources.clone();
+                    if let Object::Reference(r) = res {
+                        res = doc.load_object(r).unwrap_or(Object::Null);
+                    }
+                    let mut egs = res.as_dict().and_then(|d| d.get("ExtGState")).cloned().unwrap_or(Object::Null);
+                    if let Object::Reference(r) = egs {
+                        egs = doc.load_object(r).unwrap_or(Object::Null);
+                    }
+                    let mut st = egs.as_dict().and_then(|d| d.get(dict_name.as_str())).cloned().unwrap_or(Object::Null);
+                    if let Object::Reference(r) = st {
+                        st = doc.load_object(r).unwrap_or(Object::Null);
+                    }
+                    if let Some(d) = st.as_dict() {
+                        let num = |o: Option<&Object>| match o {
+                            Some(Object::Real(v)) => Some(*v as f32),
+                            Some(Object::Integer(v)) => Some(*v as f32),
+                            _ => None,
+                        };
+                        if let Some(a) = num(d.get("ca")) {
+                            gs_stack.current_mut().fill_alpha = a.clamp(0.0, 1.0);
+                        }
+                        if let Some(a) = num(d.get("CA")) {
+                            gs_stack.current_mut().stroke_alpha = a.clamp(0.0, 1.0);
+                        }
+                    }
+                },
                 Operator::SetLineWidth { width } => {
                     gs_stack.current_mut().line_width = *width;
                 },
@@ -463,10 +491,11 @@ impl SvgRenderer {
 
         write!(
             svg,
-            r#"<path d="{}" fill="{}" stroke="{}"{}{}{}{}{} transform="{}"/>"#,
+            r#"<path d="{}" fill="{}" stroke="{}"{}{}{}{}{}{} transform="{}"/>"#,
             path_data.trim(),
             fill,
             stroke,
+            opacity_attrs(gs, paint),
             fill_rule,
             stroke_width,
             line_cap,
@@ -728,4 +757,19 @@ mod tests {
         assert!(g.abs() < 0.001);
         assert!(b.abs() < 0.001);
     }
+}
+
+
+/// `fill-opacity` / `stroke-opacity` attributes for a painted path, only when not fully opaque.
+fn opacity_attrs(gs: &GraphicsState, paint: PathPaint) -> String {
+    let mut out = String::new();
+    let fills = matches!(paint, PathPaint::Fill | PathPaint::FillStroke | PathPaint::FillEvenOdd);
+    let strokes = matches!(paint, PathPaint::Stroke | PathPaint::FillStroke);
+    if fills && gs.fill_alpha < 1.0 {
+        out.push_str(&format!(" fill-opacity=\"{}\"", fmt_f32(gs.fill_alpha)));
+    }
+    if strokes && gs.stroke_alpha < 1.0 {
+        out.push_str(&format!(" stroke-opacity=\"{}\"", fmt_f32(gs.stroke_alpha)));
+    }
+    out
 }
