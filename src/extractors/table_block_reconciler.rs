@@ -560,7 +560,7 @@ fn reconcile_views_inner(
             assigned_runs.sort_by(|a, b| {
                 (a.row, a.col)
                     .cmp(&(b.row, b.col))
-                    .then(a.y1.partial_cmp(&b.y1).unwrap_or(std::cmp::Ordering::Equal))
+                    .then(a.y0.partial_cmp(&b.y0).unwrap_or(std::cmp::Ordering::Equal))
                     .then(a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
             });
             assigned_runs.retain(|run| !kept_cells.contains(&(run.row, run.col)));
@@ -574,43 +574,77 @@ fn reconcile_views_inner(
                 {
                     end += 1;
                 }
-                // Join runs on the same baseline with spaces, distinct
-                // baselines with newlines (baseline tolerance 2pt).
+                // Group runs into lines. A run joins the current line when its
+                // top edge OR its bottom edge is within 2pt of the previous
+                // run's: a taller glyph on a shared baseline ("-", "/" at 9pt
+                // among 7pt letters) matches on the bottom edge, a superscript
+                // ("10" + "-1") matches on the top edge. Inside a line runs are
+                // ordered by x, so neither glyph jumps to the front.
+                let mut groups: Vec<Vec<usize>> = Vec::new();
+                let (mut gy0, mut gy1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for i in idx..end {
+                    let run = &assigned_runs[i];
+                    let same_line = !groups.is_empty()
+                        && ((run.y0 - gy0).abs() <= 2.0 || (run.y1 - gy1).abs() <= 2.0);
+                    if same_line {
+                        groups.last_mut().unwrap().push(i);
+                    } else {
+                        groups.push(vec![i]);
+                    }
+                    gy0 = run.y0;
+                    gy1 = run.y1;
+                }
+                // Join runs on the same line with spaces, distinct lines with
+                // newlines.
                 let mut lines: Vec<String> = Vec::new();
                 let mut line = String::new();
                 let mut line_y = f64::NEG_INFINITY;
+                let mut line_y1 = f64::NEG_INFINITY;
                 let mut prev_x1: Option<f64> = None;
-                for run in &assigned_runs[idx..end] {
-                    if !line.is_empty() && (run.y1 - line_y).abs() > 2.0 {
+                for mut group in groups {
+                    group.sort_by(|&a, &b| {
+                        assigned_runs[a]
+                            .x0
+                            .partial_cmp(&assigned_runs[b].x0)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    if !line.is_empty() {
                         lines.push(std::mem::take(&mut line));
                         prev_x1 = None;
                     }
-                    if let Some(x1) = prev_x1 {
-                        let height = (run.y1 - run.y0).abs().max(1.0);
-                        let em = height * 0.15;
-                        // A superscript/subscript marker sits on a different
-                        // baseline from the word it belongs to ("a" + "Range",
-                        // "P" + "Torque"). Its sort position puts it next to
-                        // that word with a backward or zero gap, so the gap test
-                        // alone glues them.
-                        let baseline_shift = (run.y1 - line_y).abs() > height * 0.3;
-                        // A backward gap means the runs are out of order on the
-                        // line (a marker set to the left of a word it belongs
-                        // with); it needs the same separator a forward gap does.
-                        let needs_space = ((run.x0 - x1).abs() > em || baseline_shift)
-                            && !line.ends_with(char::is_whitespace)
-                            && !run.text.starts_with(char::is_whitespace);
-                        if needs_space {
-                            line.push(' ');
+                    for &i in &group {
+                        let run = &assigned_runs[i];
+                        if let Some(x1) = prev_x1 {
+                            let height = (run.y1 - run.y0).abs().max(1.0);
+                            let em = height * 0.15;
+                            // A superscript/subscript marker sits on a different
+                            // baseline from the word it belongs to ("a" + "Range",
+                            // "P" + "Torque"). Its sort position puts it next to
+                            // that word with a backward or zero gap, so the gap test
+                            // alone glues them.
+                            // A taller glyph on the same baseline moves only its top
+                            // edge, so both edges must differ for a real shift.
+                            let baseline_shift = (run.y0 - line_y).abs() > height * 0.3
+                                && (run.y1 - line_y1).abs() > height * 0.3;
+                            // A backward gap means the runs are out of order on the
+                            // line (a marker set to the left of a word it belongs
+                            // with); it needs the same separator a forward gap does.
+                            let needs_space = ((run.x0 - x1).abs() > em || baseline_shift)
+                                && !line.ends_with(char::is_whitespace)
+                                && !run.text.starts_with(char::is_whitespace);
+                            if needs_space {
+                                line.push(' ');
+                            }
                         }
+                        // Concatenate the runs as the page sets them: the whitespace
+                        // runs are real text. Inventing a space between runs both
+                        // doubles spaces the page has and splits words the
+                        // typesetter put in two font runs ("than" -> "tha n").
+                        line.push_str(&run.text);
+                        prev_x1 = Some(run.x1);
+                        line_y = run.y0;
+                        line_y1 = run.y1;
                     }
-                    // Concatenate the runs as the page sets them: the whitespace
-                    // runs are real text. Inventing a space between runs both
-                    // doubles spaces the page has and splits words the
-                    // typesetter put in two font runs ("than" -> "tha n").
-                    line.push_str(&run.text);
-                    prev_x1 = Some(run.x1);
-                    line_y = run.y1;
                 }
                 if !line.split_whitespace().next().is_some() {
                     line.clear();
@@ -788,6 +822,26 @@ mod tests {
         assert_eq!(tables[0].cells[1][0].text, "W: Incorporated into AC-2k.");
         assert_eq!(tables[0].cells[1][1].text, "");
         assert_eq!(tables[0].span_regions().len(), 1);
+    }
+
+    /// An exponent ("10" then a smaller raised "-1") shares the line of its
+    /// base: it matches on the top edge, not the bottom edge. Grouping by the
+    /// bottom edge alone put it on a line of its own ("-1" / "10 .").
+    #[test]
+    fn raised_exponent_stays_on_the_line_of_its_base() {
+        let spans = vec![
+            span("equal to 10", 100.0, 110.0, 50.0, 7.0),
+            span("-1", 150.0, 111.0, 6.0, 5.0),
+            span(".", 156.0, 112.0, 2.0, 5.0),
+        ];
+        let mut blocks = classify(&spans);
+        let mut tables = vec![Table::new(
+            vec![(90.0, 400.0)],
+            vec![(100.0, 130.0)],
+            Flavor::Lattice,
+        )];
+        reconcile_page(&mut blocks, &mut tables, &spans, PAGE_H);
+        assert_eq!(tables[0].cells[0][0].text, "equal to 10-1.");
     }
 
     #[test]
