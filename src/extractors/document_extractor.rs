@@ -207,7 +207,8 @@ pub fn extract_document_with_config(
     let mut reference_heading_font_size = None;
 
     for pg in 0..max_pages {
-        let spans = doc.extract_spans_unsorted(pg).unwrap_or_default();
+        let mut spans = doc.extract_spans_unsorted(pg).unwrap_or_default();
+        restore_space_glyphs(doc, pg, &mut spans);
         if spans.is_empty() {
             if config.detect_figures {
                 if let Ok(detected) = detect_figures_from_blocks(doc, pg, &[]) {
@@ -686,6 +687,63 @@ fn recommend_strategy(
     }
 }
 
+/// Re-attach source space glyphs that the unsorted span pieces lost.
+///
+/// When a real space glyph (from `extract_chars`) sits between the end of one span and the start of the
+/// next span on the same baseline, the next span gets a leading space. Only gaps the source marks with a
+/// space glyph are touched, so kerning/positioning splits ("S"+"oftware") stay joined
+/// (MIL-STD-882E: "receive"+"and retain" read "receiveand").
+fn restore_space_glyphs(doc: &mut PdfDocument, pg: usize, spans: &mut [crate::layout::TextSpan]) {
+    let spaces: Vec<(f32, f32, f32)> = match doc.extract_chars(pg) {
+        Ok(chars) => chars
+            .iter()
+            .filter(|c| c.char == ' ')
+            .map(|c| (c.bbox.x, c.bbox.x + c.bbox.width, c.bbox.y))
+            .collect(),
+        Err(_) => return,
+    };
+    attach_space_glyphs(&spaces, spans);
+}
+
+/// Pure core of [`restore_space_glyphs`]: `spaces` are (x0, x1, y) of source space glyphs.
+fn attach_space_glyphs(spaces: &[(f32, f32, f32)], spans: &mut [crate::layout::TextSpan]) {
+    if spaces.is_empty() {
+        return;
+    }
+    let starts: Vec<(f32, f32, f32)> = spans
+        .iter()
+        .filter(|s| !s.text.trim().is_empty())
+        .map(|s| (s.bbox.x, s.bbox.y, s.bbox.height.max(1.0)))
+        .collect();
+    let ends: Vec<(f32, f32, f32)> = spans
+        .iter()
+        .filter(|s| !s.text.trim().is_empty())
+        .map(|s| (s.bbox.x + s.bbox.width, s.bbox.y, s.bbox.height.max(1.0)))
+        .collect();
+    for span in spans.iter_mut() {
+        if span.text.trim().is_empty() || span.text.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let (x, y, h) = (span.bbox.x, span.bbox.y, span.bbox.height.max(1.0));
+        let has_space = spaces.iter().any(|&(s0, s1, sy)| {
+            (sy - y).abs() <= h * 0.3 && s0 >= x - h && s1 <= x + 0.5
+                && ends
+                    .iter()
+                    .any(|&(ex, ey, eh)| (ey - y).abs() <= eh.max(h) * 0.3 && (ex - s0).abs() <= 0.6)
+                // the space must be the last thing before this span: no other piece ends after it
+                && !ends.iter().any(|&(ex, ey, eh)| {
+                    (ey - y).abs() <= eh.max(h) * 0.3 && ex > s0 + 0.6 && ex <= x + 0.5
+                })
+                && !starts.iter().any(|&(sx, sy, sh)| {
+                    (sy - y).abs() <= sh.max(h) * 0.3 && sx >= s1 - 0.6 && sx < x - 0.1
+                })
+        });
+        if has_space {
+            span.text.insert(0, ' ');
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,5 +844,74 @@ mod tests {
             serde_json::to_vec(&enabled).expect("serialize enabled result"),
             serde_json::to_vec(&disabled).expect("serialize disabled result"),
         );
+    }
+}
+
+#[cfg(test)]
+mod space_glyph_tests {
+    use super::attach_space_glyphs;
+    use crate::geometry::Rect;
+    use crate::layout::{Color, FontWeight, TextSpan};
+
+    fn span(text: &str, x: f32, width: f32) -> TextSpan {
+        TextSpan {
+            text: text.to_string(),
+            bbox: Rect {
+                x,
+                y: 351.0,
+                width,
+                height: 12.0,
+            },
+            font_name: "T".to_string(),
+            font_size: 12.0,
+            font_weight: FontWeight::Normal,
+            is_italic: false,
+            color: Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+            },
+            mcid: None,
+            sequence: 0,
+            split_boundary_before: false,
+            offset_semantic: false,
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            horizontal_scaling: 100.0,
+            primary_detected: false,
+        }
+    }
+
+    #[test]
+    fn source_space_glyph_between_pieces_is_restored() {
+        // MIL-STD-882E p14: "receive" ends at 216.72, a space glyph 216.72..219.72, "and" starts at 219.72.
+        let mut s = vec![
+            span("receive", 182.16, 34.56),
+            span("and retain", 219.72, 50.0),
+        ];
+        attach_space_glyphs(&[(216.72, 219.72, 351.0)], &mut s);
+        assert_eq!(s[1].text, " and retain");
+    }
+
+    #[test]
+    fn kerning_split_without_space_glyph_stays_joined() {
+        let mut s = vec![span("S", 108.0, 7.0), span("oftware", 118.0, 36.0)];
+        attach_space_glyphs(&[], &mut s);
+        assert_eq!(s[1].text, "oftware");
+        // a space glyph elsewhere on the line does not split it either
+        attach_space_glyphs(&[(160.0, 163.0, 351.0)], &mut s);
+        assert_eq!(s[1].text, "oftware");
+    }
+
+    #[test]
+    fn space_before_the_previous_piece_is_not_moved_onto_the_next() {
+        // TOC "..... 45": the space precedes "4", so "5" must not get it.
+        let mut s = vec![
+            span(".....", 336.0, 189.0),
+            span("4", 526.68, 6.0),
+            span("5", 532.44, 6.0),
+        ];
+        attach_space_glyphs(&[(525.0, 528.0, 351.0)], &mut s);
+        assert_eq!(s[2].text, "5");
     }
 }
