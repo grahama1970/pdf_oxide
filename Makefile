@@ -2,7 +2,7 @@
 #
 # Common development tasks for building and testing the Python package
 
-.PHONY: dev install test build clean help lint-py fmt-py fmt-py-check check-py
+.PHONY: smokes-cli-fast dev install test build clean help lint-py fmt-py fmt-py-check check-py
 
 # Development install (editable mode)
 # Builds the Rust extension and installs the Python package in development mode
@@ -141,3 +141,7 @@ help:
 	@echo ""
 	@echo "Help:"
 	@echo "  make help             - Display this help message"
+
+# Fast gate used by the Stop hook (prefers smokes-cli-fast over test)
+smokes-cli-fast:
+	bash scripts/gate_fast.sh
