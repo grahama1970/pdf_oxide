@@ -364,6 +364,60 @@ fn merge_lattice_and_ruled(lattice_tables: Vec<Table>, ruled_tables: Vec<Table>)
 mod ruled_merge_tests {
     use super::*;
 
+    /// One Helvetica page holding `content`.
+    fn page(content: &str) -> PdfDocument {
+        let objects = [
+            "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>".to_string(),
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>".to_string(),
+            format!("<</Length {}>>stream\n{content}\nendstream", content.len()),
+            "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_string(),
+        ];
+        let mut out = String::from("%PDF-1.4\n");
+        let mut starts = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            starts.push(out.len());
+            out += &format!("{} 0 obj\n{body}\nendobj\n", i + 1);
+        }
+        let xref = out.len();
+        out += "xref\n0 6\n0000000000 65535 f \n";
+        for start in starts {
+            out += &format!("{start:010} 00000 n \n");
+        }
+        out += &format!("trailer<</Size 6/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF");
+        PdfDocument::open_from_bytes(out.into_bytes()).unwrap()
+    }
+
+    #[test]
+    fn unplaced_text_does_not_stop_a_definition_list() {
+        let good: String = ["Alpha", "Bravo", "Charlie", "Delta"]
+            .iter()
+            .enumerate()
+            .map(|(i, term)| {
+                let y = 700 - 30 * i;
+                format!("BT /F1 10 Tf 1 0 0 1 72 {y} Tm ({term}) Tj ET BT /F1 10 Tf 1 0 0 1 300 {y} Tm (the meaning of {term}) Tj ET ")
+            })
+            .collect();
+        let huge = "9".repeat(60); // read as infinity, and infinity times zero is NaN
+        let lost = format!("BT /F1 10 Tf {huge} 0 0 {huge} {huge} {huge} Tm (lost) Tj ET");
+        let config = ExtractConfig { strategy: Strategy::DefinitionList, ..Default::default() };
+        let texts = |doc: &mut PdfDocument| -> Vec<Vec<String>> {
+            extract_tables(doc, &config).unwrap().iter()
+                .flat_map(|t| t.cells.iter().map(|r| r.iter().map(|c| c.text.clone()).collect()))
+                .collect()
+        };
+        let want = texts(&mut page(&good));
+        let mut doc = page(&format!("{good}{lost}"));
+        let spans = doc.extract_spans(0).unwrap();
+        assert!(
+            spans.iter().any(|s| s.text.contains("lost") && !(s.bbox.x.is_finite() && s.bbox.y.is_finite())),
+            "the page must hold unplaced text: {:?}",
+            spans.iter().map(|s| (&s.text, s.bbox)).collect::<Vec<_>>()
+        );
+        assert!(!want.is_empty(), "the page must hold a definition list");
+        assert_eq!(texts(&mut doc), want);
+    }
+
     #[test]
     fn boxed_frame_does_not_hide_borderless_stream_table() {
         let frame = Table::new(vec![(72.0, 283.0)], vec![(411.0, 471.0)], Flavor::Lattice);
