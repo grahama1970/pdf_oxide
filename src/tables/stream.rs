@@ -630,7 +630,8 @@ pub fn extract_stream(
     };
 
     // Sort elements in reading order: top-to-bottom, left-to-right
-    let mut sorted = elements.to_vec();
+    let mut sorted: Vec<TextElement> =
+        elements.iter().filter(|e| e.is_placed()).cloned().collect();
     sorted.sort_by(|a, b| {
         a.y0.partial_cmp(&b.y0)
             .unwrap()
@@ -891,6 +892,26 @@ mod tests {
         let rows = group_rows(&elements, 2.0);
         let cols = detect_columns(&rows, 200.0);
         assert!(is_phantom_table(&rows, &cols));
+    }
+
+    #[test]
+    fn text_without_a_real_position_does_not_stop_table_extraction() {
+        let mut elements = make_elements(&[
+            &[("Name", 10.0, 10.0, 50.0, 22.0), ("Value", 110.0, 10.0, 160.0, 22.0)],
+            &[("alpha", 10.0, 30.0, 50.0, 42.0), ("100", 110.0, 30.0, 140.0, 42.0)],
+            &[("beta", 10.0, 50.0, 50.0, 62.0), ("200", 110.0, 50.0, 140.0, 62.0)],
+        ]);
+        let config = ExtractConfig { flavor: Flavor::Stream, min_edge_elements: 2, ..Default::default() };
+        let texts = |t: &[Table]| -> Vec<String> {
+            t.iter().flat_map(|t| t.cells.iter().flatten().map(|c| c.text.clone())).collect()
+        };
+        let want = texts(&extract_stream(&elements, 200.0, 100.0, &config));
+        elements.extend(make_elements(&[&[
+            ("lost", f64::NAN, f64::NAN, f64::NAN, f64::NAN),
+            ("far", 1.0, 1.0, f64::INFINITY, f64::INFINITY),
+        ]]));
+        assert!(!want.is_empty());
+        assert_eq!(texts(&extract_stream(&elements, 200.0, 100.0, &config)), want);
     }
 
     #[test]

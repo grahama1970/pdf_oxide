@@ -45,6 +45,14 @@ pub struct TextElement {
 }
 
 impl TextElement {
+    /// Whether the element has a real position. A broken text matrix can give NaN or infinity;
+    /// such text belongs to no row or column and cannot be sorted.
+    pub fn is_placed(&self) -> bool {
+        [self.x0, self.y0, self.x1, self.y1]
+            .iter()
+            .all(|v| v.is_finite())
+    }
+
     /// Horizontal center of this element.
     pub fn x_mid(&self) -> f64 {
         (self.x0 + self.x1) / 2.0

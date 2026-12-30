@@ -125,6 +125,7 @@ fn extract_page(
                 },
             }
         })
+        .filter(TextElement::is_placed)
         .collect();
 
     if config.strategy == Strategy::DefinitionList {
